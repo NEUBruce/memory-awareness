@@ -2,7 +2,7 @@
 
 CSE 291A course project, Option 1. This repository covers Phase 1 (FIFO baseline and profiling) and Phase 2 (memory-aware admission).
 
-**Final report:** [`reports/final-report-en/final-report.en.pdf`](reports/final-report-en/final-report.en.pdf) (LaTeX source and figure script in the same folder). Phase 1 report: [`phase-1-report.pdf`](phase-1-report.pdf).
+**Phase 1 report:** [`phase-1-report.pdf`](phase-1-report.pdf).
 
 **Research question:** When does fixed-concurrency serving become inefficient for mixed agent workloads, and can memory-aware adaptive concurrency complete more agent work while keeping memory bounded?
 
@@ -18,8 +18,7 @@ Two complementary experiments study this question:
 .
 ├── trace-mem-agent-serving/   Trace-driven replay: code, dataset, raw results (README in English)
 │   └── phase2_replay/         Phase 2 replay scheduler: FIFO, Budget, Budget+Slot
-├── task-mem-agent-serving/    Live τ²-bench task runs: agentserve package, configs, reports, raw results (README in Chinese)
-└── reports/                   Final report (English and Chinese), Phase 1 combined analysis
+└── task-mem-agent-serving/    Live τ²-bench task runs: agentserve package, configs, reports, raw results (README in Chinese)
 ```
 
 Each folder is self-contained, with its own README, setup steps and results.
@@ -78,7 +77,7 @@ We compare three admission policies in front of llama.cpp:
 | Budget | FIFO plus a token gate: a request of size W = prompt + generation reserve G enters only if the reservations of all running requests plus W fit into the pool minus a fixed margin | both |
 | Budget+Slot | Budget plus task-level accounting: each admitted task keeps one llama.cpp slot (`id_slot`), idle tasks' retained histories count against the pool, resident tasks get growth headroom, later-arriving idle tasks are evicted when space runs out, and a reused slot is erased first if its old context is larger than the new reservation | replay only |
 
-**Main results** (details in the final report):
+**Main results:**
 
 - **Replay, 32,768-token pool, cap 4.** FIFO-4 completes 1/13 long and 13/25 mixed tasks; Budget raises this to 8/13 and 22/25, 21/25 but is slower than tuned FIFO-1. Budget+Slot completes every task in every scenario, with 40–45% higher mixed and 56% higher long-task throughput than FIFO-1, and cuts new prompt tokens per step from about 3,900 to 600. Costs: no gain on short-only batches, and longer waits for short tasks in closed-loop mixed load.
 - **Live, 131,072-token pool, thinking on.** In a burst of 24 tasks, Budget reduces backend capacity events from 8 to 1 relative to FIFO-16. On held-out tasks the budget never binds; Budget and tuned FIFO-8 each succeed on 10/24 in the two near-saturation pairs, and token counting costs 73–84 ms per request at P95.
