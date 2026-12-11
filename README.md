@@ -1,8 +1,8 @@
 # Memory-Aware Agent Edge Serving
 
-CSE 291A course project, Option 1. This repository covers Phase 1, baseline and profiling.
+CSE 291A course project, Option 1. This repository covers Phase 1 (FIFO baseline and profiling) and Phase 2 (memory-aware admission).
 
-**综合中文报告初稿：** [Phase 1：FIFO 基线、上下文复用与共享 KV 容量边界](PHASE1_REPORT.zh-CN.md)，汇总 trace 重放与在线任务结果，并逐项对照 Phase 1 要求。
+**Final report:** [`reports/final-report-en/final-report.en.pdf`](reports/final-report-en/final-report.en.pdf) (LaTeX source and figure script in the same folder). Phase 1 report: [`phase-1-report.pdf`](phase-1-report.pdf).
 
 **Research question:** When does fixed-concurrency serving become inefficient for mixed agent workloads, and can memory-aware adaptive concurrency complete more agent work while keeping memory bounded?
 
@@ -17,7 +17,9 @@ Two complementary experiments study this question:
 ```text
 .
 ├── trace-mem-agent-serving/   Trace-driven replay: code, dataset, raw results (README in English)
-└── task-mem-agent-serving/    Live τ²-bench task runs: agentserve package, configs, reports, raw results (README in Chinese)
+│   └── phase2_replay/         Phase 2 replay scheduler: FIFO, Budget, Budget+Slot
+├── task-mem-agent-serving/    Live τ²-bench task runs: agentserve package, configs, reports, raw results (README in Chinese)
+└── reports/                   Final report (English and Chinese), Phase 1 combined analysis
 ```
 
 Each folder is self-contained, with its own README, setup steps and results.
@@ -64,7 +66,31 @@ Both experiments use three separate knobs, and only K is swept in each experimen
    - Retained contexts occupy the same KV pool that running requests need.
 6. **Task quality did not change with K in the live runs** (1/4 in the pilot and 2/8 in the calibration at every K). The 8B model limits success.
 
-**Phase 2 direction:** admit requests by a token budget — each task's current context plus its expected growth, including thinking output — rather than by request count or GPU memory. Keep retention (S) separate from execution (K) so that prefixes stay resident. Compare against the best fixed K tuned on development tasks: replay gives the fair comparison, live runs measure task success, and held-out tasks are used for the final evaluation.
+**Phase 2 direction (from Phase 1):** admit requests by a token budget — each task's current context plus its expected growth, including thinking output — rather than by request count or GPU memory. Keep retention (S) separate from execution (K) so that prefixes stay resident. Compare against the best fixed K tuned on development tasks: replay gives the fair comparison, live runs measure task success, and held-out tasks are used for the final evaluation.
+
+## Phase 2: memory-aware admission
+
+We compare three admission policies in front of llama.cpp:
+
+| Policy | Rule | Where |
+|---|---|---|
+| FIFO-K | Strict FIFO, at most K requests in flight (Phase 1 baseline) | both |
+| Budget | FIFO plus a token gate: a request of size W = prompt + generation reserve G enters only if the reservations of all running requests plus W fit into the pool minus a fixed margin | both |
+| Budget+Slot | Budget plus task-level accounting: each admitted task keeps one llama.cpp slot (`id_slot`), idle tasks' retained histories count against the pool, resident tasks get growth headroom, later-arriving idle tasks are evicted when space runs out, and a reused slot is erased first if its old context is larger than the new reservation | replay only |
+
+**Main results** (details in the final report):
+
+- **Replay, 32,768-token pool, cap 4.** FIFO-4 completes 1/13 long and 13/25 mixed tasks; Budget raises this to 8/13 and 22/25, 21/25 but is slower than tuned FIFO-1. Budget+Slot completes every task in every scenario, with 40–45% higher mixed and 56% higher long-task throughput than FIFO-1, and cuts new prompt tokens per step from about 3,900 to 600. Costs: no gain on short-only batches, and longer waits for short tasks in closed-loop mixed load.
+- **Live, 131,072-token pool, thinking on.** In a burst of 24 tasks, Budget reduces backend capacity events from 8 to 1 relative to FIFO-16. On held-out tasks the budget never binds; Budget and tuned FIFO-8 each succeed on 10/24 in the two near-saturation pairs, and token counting costs 73–84 ms per request at P95.
+
+**Phase 2 code and results:**
+
+| Part | Code | Results |
+|---|---|---|
+| Replay | [`trace-mem-agent-serving/phase2_replay/`](trace-mem-agent-serving/phase2_replay/) (stdlib only; see its README for commands; groups A/K2/B/C/D = FIFO-1/FIFO-2/FIFO-4/Budget/Budget+Slot) | `trace-mem-agent-serving/results/phase2_replay/summary.csv` and one folder per run; first Budget+Slot prototype in `results/phase2_replay_D_before_fix/`; logs `phase2_dev.log`, `phase2_all.log` |
+| Live | `task-mem-agent-serving/agentserve/admission.py`, `gateway.py`, `phase2.py`, `phase2_report.py` | `task-mem-agent-serving/results/phase2-dev-*`, `phase2-heldout-*`, `phase2-repeat-*`, `phase2-stress-*`, `phase2-heldout-report-summary.csv` |
+
+Tests without a GPU: `python3 phase2_replay/test_scheduler.py` (from `trace-mem-agent-serving/`) and `pip install -e '.[test]' && pytest` (from `task-mem-agent-serving/`).
 
 ## Getting started
 
@@ -78,6 +104,7 @@ Both parts use llama.cpp with CUDA, the Qwen3-8B Q4_K_M GGUF model and τ²-Benc
 | Experiment | Main files |
 |---|---|
 | Trace replay | `trace-mem-agent-serving/results/overview_360.txt` (all 22 runs on one time window); per-run raw data in `results/<exp>/<mix>/k<K>_r0/`; dataset in `data/` |
+| Phase 2 | See the Phase 2 table above |
 | Live runs | Phase 1 report `task-mem-agent-serving/docs/phase1-report.zh-CN.md`; metrics `results/phase1-report-analysis/metrics.json`; reports for the high-concurrency sweep, the supplement, the slot calibration and the domain profile in the matching `results/*/REPORT.md` |
 
 ## Upstream projects
