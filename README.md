@@ -104,7 +104,7 @@ Both parts use llama.cpp with CUDA, the Qwen3-8B Q4_K_M GGUF model and τ²-Benc
 |---|---|
 | Trace replay | `trace-mem-agent-serving/results/overview_360.txt` (all 22 runs on one time window); per-run raw data in `results/<exp>/<mix>/k<K>_r0/`; dataset in `data/` |
 | Phase 2 | See the Phase 2 table above |
-| Live runs | Phase 1 report `task-mem-agent-serving/docs/phase1-report.zh-CN.md`; metrics `results/phase1-report-analysis/metrics.json`; reports for the high-concurrency sweep, the supplement, the slot calibration and the domain profile in the matching `results/*/REPORT.md` |
+| Live runs | Phase 1 metrics `task-mem-agent-serving/results/phase1-report-analysis/metrics.json`; reports for the high-concurrency sweep, the supplement, the slot calibration and the domain profile in the matching `results/*/REPORT.md` |
 
 ## Upstream projects
 
