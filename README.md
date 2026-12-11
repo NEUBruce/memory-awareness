@@ -2,8 +2,6 @@
 
 CSE 291A course project, Option 1. This repository covers Phase 1 (FIFO baseline and profiling) and Phase 2 (memory-aware admission).
 
-**Phase 1 report:** [`phase-1-report.pdf`](phase-1-report.pdf).
-
 **Research question:** When does fixed-concurrency serving become inefficient for mixed agent workloads, and can memory-aware adaptive concurrency complete more agent work while keeping memory bounded?
 
 Multi-step LLM agents re-send their whole conversation on every step, so each request is longer than the last and needs more KV-cache memory. We serve such agents with llama.cpp behind a FIFO scheduler that admits at most K requests at a time, and measure where fixed K stops working.
