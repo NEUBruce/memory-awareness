@@ -321,6 +321,10 @@ python -m agentserve.profile --out results/你的画像目录 --summarize-only
 
 ## 下一步实验与 Phase 2
 
+**Phase 2 在线任务中文报告草稿**见 [按 token 预算准入的在线评估](docs/phase2-report.zh-CN.md)，汇总开发选参、15 组 held-out 结果和在线压力诊断。
+
+**Phase 2 在线实验方案**见 [FIFO 与 token 预算准入](docs/phase2-plan.zh-CN.md)，包含策略实现、开发集 fixed-K 选择和 held-out 评估协议。
+
 **Phase 1报告初稿与已完成补测：** [中文报告](docs/phase1-report.zh-CN.md) · [汇总指标与可导出图表](results/phase1-report-analysis/metrics.json)。补测168次全部评分；K12/seed302出现12次可恢复HTTP容量错误，固定并发参考建议优先S16/K8，详细限制见报告。
 
 Phase 1定向补测已结束：[实时进度](results/phase1-supplement-20261104T050007Z/STATUS.md) · [补测报告](results/phase1-supplement-20261104T050007Z/REPORT.md)。计划168次执行，包含同分配K4/K8锚点、K8/K12的seed301/302重复，以及N=K=8的工具延迟0/1/5秒专项。

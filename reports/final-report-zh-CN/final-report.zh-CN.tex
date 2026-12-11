@@ -1,0 +1,262 @@
+% Compile twice with xelatex after installing xeCJK and Noto Serif CJK SC.
+% From this directory: xelatex -halt-on-error final-report.zh-CN.tex
+\documentclass[10pt,twocolumn,letterpaper]{article}
+\usepackage[letterpaper,total={7in,9in},includefoot,centering,columnsep=0.28in]{geometry}
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\setmainfont{Liberation Serif}
+\setCJKmainfont[AutoFakeBold=2]{Noto Serif CJK SC}
+\usepackage{amsmath,graphicx,booktabs,tabularx,array}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+\urlstyle{same}
+\pagestyle{plain}
+\setlength{\emergencystretch}{1.1em}
+\setlength{\parindent}{2em}
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{10pt plus 2pt minus 2pt}
+\setlength{\abovecaptionskip}{5pt}
+\setlength{\belowcaptionskip}{1pt}
+\renewcommand{\figurename}{图}
+\renewcommand{\tablename}{表}
+\renewcommand{\refname}{参考文献}
+\newcommand{\tauBench}{\ensuremath{\tau^2}\mbox{-Bench}}
+\newcommand{\kv}{KV 缓存}
+\newcommand{\replay}{回放}
+\makeatletter
+\AtBeginDocument{\typeout{REPORT-FORMAT body=\f@size pt, leading=\the\baselineskip, width=\the\textwidth, height-with-footer=\the\dimexpr\textheight+\footskip\relax}}
+\makeatother
+\hypersetup{unicode=true,pdftitle={共享 KV 容量约束下的多步 Agent 内存感知调度},pdfauthor={Haonian Luo, Ruolan Xie, Minghao Pan}}
+
+\begin{document}
+\twocolumn[
+\begin{@twocolumnfalse}
+\begin{center}
+{\LARGE\bfseries 共享 KV 容量约束下的多步 Agent 内存感知调度\par}
+\vspace{4pt}
+{\large Haonian Luo \qquad Ruolan Xie \qquad Minghao Pan\par}
+\vspace{2pt}
+CSE 291A，2026 年秋季，Option 1 Group 20
+\end{center}
+\vspace{4pt}
+\end{@twocolumnfalse}
+]
+\section*{摘要}
+
+多步 Agent 在模型推理与工具调用之间交替，上下文随步骤增长。固定并发只控制在途请求数，过多长上下文仍可能撑满共享 KV 池，使已经执行多步的任务失败。我们先用回放和真实任务定位容量边界，再实现请求级 token 准入（Budget），并在回放中增加任务级记账与固定 slot（Budget+Slot）。在线压力诊断中，Budget 相对同并发上限 FIFO 将后端容量事件从 8 次降至 1 次。混合与长任务回放中，Budget+Slot 完成全部任务，吞吐分别比调优 FIFO-1 高 40--45\% 和 56\%。在两轮独立在线近饱和混合配对中，Budget 和调优 FIFO-8 各成功 10/24，预算门槛从未触发，网关仍需模板化与计数。结果表明，容量保护的价值取决于实际 KV 竞争，吞吐收益还取决于可复用的任务历史。
+
+\section{问题与动机}
+
+Agent 的一次用户任务通常跨越多个模型请求。每次工具调用结果会进入对话历史，下一轮推理需要处理更长的 prompt。工具执行和用户交互期间，请求停止占用推理并发，后端却可能继续保留其历史 KV。一个请求的 token 需求也会在生成过程中继续增加，开启 thinking 的在线负载尤其如此。因此，两个拥有相同在途请求数的批次可能有不同的 KV 压力。
+
+我们研究两个问题。第一，在共享 KV 容量固定的运行时，请求级预算能否减少高并发下的容量失败，同时维持完整任务的成功数？第二，保留任务历史能否减少后续请求的重复预填充，使更多完整任务在同一批次内结束？前者既在受控回放中比较，也在真实 Agent 中测量。后者使用输入固定的回放，以便分辨重复计算与生成轨迹变化。
+
+本文有三项贡献。
+\begin{itemize}
+\setlength{\itemsep}{0pt}\setlength{\topsep}{3pt}
+\item 通过并发、负载混合、缓存和工具间隔扫描，定位多步 Agent 的 KV 晚失败与复用机会。
+\item 实现请求级预算网关，以及按任务维护 KV 工作集的固定 slot 调度器，处理 slot 清除与实际释放不同步的问题。
+\item 以调优固定并发为对照，在回放中量化吞吐和短任务等待，在真实任务中验证容量保护及其失效边界。
+\end{itemize}
+
+\section{Phase 1：定位容量边界}
+\label{sec:phase1}
+
+\begin{table}[tb]
+\centering
+\caption{Phase 1 回放并发扫描。32,768-token 共享池，60--360 秒共同窗口，单元格为正常完成数／失败数。}
+\label{tab:phase1}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+并发上限 & 短任务 & 长任务 & 混合任务 \\
+\midrule
+$K=1$ & 25/0 & 4/0 & 10/0 \\
+$K=2$ & 32/0 & 4/0 & 9/0 \\
+$K=4$ & 27/0 & 2/8 & 8/4 \\
+$K=8$ & 0/120 & 0/120 & 0/120 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+表~\ref{tab:phase1} 显示，可用并发取决于池容量与任务历史长度。固定 $K=4$ 时短任务在稳态窗口内没有失败，长任务却只有 2 个正常完成。失败发生在第 8--21 步。全程约 85\% 的 API 报告 token 属于最终失败的任务，其中也包含已复用的 prompt token。这个结果促使我们控制新增上下文与生成预留，并在每一步重新检查容量。
+
+历史复用和工具间隔决定了剩余的提速空间。混合回放在 $K=2$ 时关闭 prefix cache，所计 prompt 与输出 token 吞吐从约 3,939 降至 1,958~tokens/s，任务吞吐从 1.8 降至 0.6~任务/分钟。同一混合负载的工具间隔从 0 增至 2 秒，12 个闭环 Agent 仍维持 1.8~任务/分钟。在线 $N=K=8$ 的工具间隔从 0 增至 5 秒时，无忙碌 slot 的采样比例从 1.8\% 升至 15.1\%。工具等待是否留下推理空档，取决于有没有其他可运行任务补位。
+
+真实在线首轮有 24 个开发任务同时到达，后端使用 16 个 slot 和 131,072-token 共享池。固定 $K=16$ 出现 7 次最终 KV 分配失败、112 次容量相关 HTTP 错误尝试，6 个任务没有有效评分。补测 $K=12$ 也出现一次经重试恢复的容量事件。各组显存峰值约 22.84 GiB。物理显存已经预分配，容量诊断需要观察后端的逻辑 KV 分配。
+
+\section{设计与实现}
+
+\begin{figure}[tb]
+\centering
+\includegraphics[width=\columnwidth]{figures/architecture.pdf}
+\caption{请求级网关与共享 KV 池。在线保留真实 Agent 工作流，固定 slot 组合仅在受控回放中评估。}
+\label{fig:arch}
+\end{figure}
+
+图~\ref{fig:arch} 展示系统路径。任务 Driver 按清单启动 Agent，Agent 每次推理通过网关进入 llama.cpp。工具与外部用户模拟器在任务流程中执行，网关的并发计数只跟踪本地 Agent 请求。我们区分 Driver 同时运行的任务上限 $N$、网关在途请求上限 $K$ 和后端的 slot 数 $S$。三者分开记录，避免用配置的上限代替实际并发。
+
+本文用 \textbf{FIFO-K} 表示固定并发的请求级先进先出策略，例如 FIFO-8。\textbf{Budget} 在同一队列上增加请求级 token 预算。\textbf{Budget+Slot} 在 Budget 上进一步按任务记账并绑定 slot。
+
+\subsection{请求级 token 预算}
+
+在线版本保持严格请求级 FIFO。网关使用同一后端的聊天模板和 tokenizer，计入工具定义、工具返回和生成提示，获得完整 prompt token 数 $P(r)$。对队首请求 $r$，估计占用 $W(r)=P(r)+G$，其中 $G$ 预留全部生成空间，包括 thinking。Phase 1 的容量关系 $T_{\mathrm{resident}}+\Delta T_{\mathrm{prompt}}+T_{\mathrm{headroom}}\leq C_{\mathrm{pool}}$ 在请求级实现中用在途预留和固定余量近似。并发允许时，队首按下式准入。
+\[
+\sum_{i\in A} W(i)+W(r)\ \leq\ B,\qquad B=C-M.
+\]
+$A$ 是在途请求集合，$C$ 是共享池容量，$M$ 为保留给闲置历史和估算误差的固定余量。在线实验冻结 $G=2{,}500$，$M=\lceil0.10C\rceil$，得到有效预算 $B=117{,}964$ tokens。预留与请求关联，等待估算期间保留队列顺序，请求结束后释放计数。对无法确认已经终止的上游请求，保留预留并暂停新的派发。估算失败时按单请求上限记账，估算超过有效预算的请求在池中没有其他在途请求时单独运行。
+
+预留量是网关用于准入的代理量。系统依赖后端保留和释放实际 KV，预算策略不提前扣除可能命中的 prefix，也不修改请求的生成参数。因此，策略可限制预测需求，但未知的生成长度和后端回收行为仍可能带来容量错误。
+
+\subsection{回放中的任务级准入与固定 slot}
+
+Budget+Slot 将其他闲置任务保留的历史也计入工作集。若新任务请求为 $r$，试算占用包含在途预留 $\sum_{i\in A}W(i)$、本步预留 $W(r)$ 及其他闲置任务的历史 $H_{\mathrm{idle}}$。新任务还须为每个已常驻的任务保留 1,024 tokens 增长空间。网关在后端步骤返回后更新历史长度。
+
+\begin{figure}[!tb]
+\setlength{\parindent}{0pt}\raggedright
+\textbf{Budget+Slot 的准入过程}\\
+1.\ 先选已准入任务，同类按任务到达顺序。\\
+2.\ 检查并发上限，试算在途预留、本步和闲置历史。\\
+3.\ 新任务同时检查常驻任务的增长空间。\\
+4.\ 已准入任务缺空间或 slot 时，尝试驱逐更晚到达的闲置任务。\\
+5.\ 仍放不下则等待，满足条件后优先续用原 slot。\\
+6.\ 接手空闲 slot 时，旧内容超过本步预留则先清除。\\
+7.\ 绑定 slot、登记本步预留，再向后端派发。
+\end{figure}
+
+网关通过 \texttt{id\_slot} 指定 llama.cpp 的 slot，通过 \texttt{POST /slots/\{id\}?action=erase} 在派发前执行所需清除。被驱逐的任务保留原到达顺序，再次运行时重算历史。普通请求等待时，只有更早任务已经占用太多空间、即使后续任务全退出也无法立即运行的已准入任务，才可能被后续请求越过。超预算的单个请求沿用独占运行规则。第~\ref{sec:lessons} 节讨论了显式清除的原因。
+
+回放网关以字符数折算首步 prompt 长度，后续以最近一次后端实际 prompt 长度加新增消息的估算增量。所有组使用相同的后端缓存配置。FIFO-K 与 Budget 由 llama.cpp 自动管理缓存位置，Budget+Slot 增加任务绑定、任务级准入和主动回收。在线实验只测试 Budget。
+
+\section{评估方法}
+
+\begin{table*}[!t]
+\centering
+\caption{Phase 2 的两条评估路径。复用 Phase 1 开发任务的在线压力诊断单独计算。}
+\label{tab:setup}
+\begin{tabularx}{\textwidth}{@{}p{0.19\textwidth}XX@{}}
+\toprule
+设置 & 受控回放 & 真实在线任务 \\
+\midrule
+运行时与工作负载 & Qwen3-8B Q4\_K\_M，32,768-token 共享池，$S=16$；固定录制轨迹，thinking 关闭；llama.cpp \texttt{785322d17}，Blackwell MIG 1g.24gb & 同型号量化模型，131,072-token f16 共享池，$S=16$，$N=24$，开启 thinking 和真实工具与用户模拟器 \\
+开发集与对照 & 在 $K\in\{1,2\}$ 中优先按完整任务数选 $K=1$；另比 FIFO-2、FIFO-4、Budget $K_{\max}=4$ 和 Budget+Slot & 在 $K\in\{4,8,16\}$ 中选 $K=8$；比较 FIFO-16 与 Budget $K_{\max}=16$，固定生成预留 2,500 tokens \\
+评估输入 & held-out 25 个任务的长、短、混合轨迹，混合负载两个种子；12 个 Agent 闭环，另有每分钟 1、2、4 个任务的泊松到达 & 三领域 held-out 共 15 组、180 次执行；另有 24 个开发任务同时到达的三策略压力诊断 \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+两条实验路径共享模型族和请求级基线，任务生成和 KV 池大小不同，见表~\ref{tab:setup}。Phase 1 用回放扫描并发、任务混合、工具间隔、缓存开关与固定 KV 划分，并用 312 次 Blackwell 在线任务执行观察实际容量与评分。Phase 2 在固定回放任务上评估调度决策，再用独立在线任务验证端到端质量与开销。回放保留每个任务的请求链和步骤间等待，由客户端提供后续步骤的固定请求。它刻画推理与调度成本，语义质量由在线评估。Phase 2 回放使用 held-out 的 25 个 airline 任务，其中短任务 12 个、长任务 13 个，工具返回后等待 0.5 秒，回复用户后等待 3.5 秒。闭环实验由 12 个 Agent 依次领取任务，每个任务恰好执行一次；开放到达实验按泊松过程，以每分钟 1、2、4 个任务提交同一组混合任务。每组运行至全部任务结束，上限 45 分钟。
+
+回放开发集优先排除不能完成全部任务的固定并发。$K=1$ 完成 25/25，而 $K=2$ 完成 23/25，故冻结 $K=1$ 作为主要固定并发基线。Phase 1 按稳态窗口选出的 $K=2$，沿用 Phase 1 启动参数时在 Phase 2 开发集上完成 23/25，因此作为对照保留。回放请求预算为池容量留出 5\%，每请求预留 512 个生成 token。真实在线开发集使用两档到达率 0.25 与 1.0 任务/分钟，在 $K=4,8,16$ 和 1,600、2,500-token 两种生成预留之间选参。各开发组没有 KV 分配失败，按两档等权的成功吞吐选出 $K=8$ 和 2,500-token 预留。
+
+正式在线测试从独立测试划分冻结清单，使用低到达率混合、近饱和混合、近饱和短任务为主与同平均到达率的突发混合四种场景。三策略在同一配对内重用任务、到达时刻、种子、模型参数和评分规则。近饱和混合使用 seed 401 和 402 进行两轮配对比较，其他场景各运行一轮。压力诊断选择 Phase 1 的 24 个开发任务，统一在 $t=0$ 提交，以观察 held-out 中没有触发的预算条件。
+
+我们以完整任务作为主单位。回放要求录制步骤全部完成，吞吐以实际批次分钟计。回放不再使用 Phase 1 的固定稳态窗口，因为失败配置中只剩较短任务落在窗口内，会使吞吐和时延偏向幸存样本；只有完成数相同时才直接比较批次耗时。在线用 \tauBench 的成功评分，成功率分母是全部计划任务，未评分任务计入提交分母。在线主 goodput 以配对内固定观察窗口计，另报告实际批次耗时。任务 E2E 从计划到达至终止。容量事件来自后端，单次事件可以影响多个请求或引发重试，因此另报容量相关 HTTP 尝试、有效评分和最终成功数。失败提前终止时，需结合评分覆盖解释时延。
+
+\section{实验结果}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{figures/replay.pdf}
+\caption{回放的容量与复用对照。(a) 三个策略的最高请求并发均为 4。(b) 比较均完成该批任务的 FIFO-1 与 Budget+Slot，只统计成功请求中有历史的步骤。}
+\label{fig:replay}
+\end{figure*}
+
+\begin{table*}[!t]
+\centering
+\caption{Phase 2 闭环回放主结果。混合负载取 seed 0，长、短任务各运行一轮。前三个负载单元格为完成数/计划数和吞吐（任务/分钟）。最后一列统计混合负载中有历史且请求成功的步骤，每步新算 prompt tokens。}
+\label{tab:replay}
+\begin{tabular*}{0.95\textwidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+策略 & 长任务 & 混合任务 & 短任务 & 混合每步新算 tokens \\
+\midrule
+FIFO-1 & 13/13，0.73 & 25/25，1.24 & 12/12，5.18 & 3,957 \\
+FIFO-2 & 11/13，0.51 & 23/25，1.14 & 12/12，6.33 & 3,155 \\
+FIFO-4 & 1/13，0.16 & 13/25，1.48 & 12/12，5.59 & 1,291 \\
+Budget & 8/13，0.40 & 22/25，0.83 & 12/12，5.61 & 3,704 \\
+Budget+Slot & 13/13，1.13 & 25/25，1.81 & 12/12，5.14 & 579 \\
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+\subsection{Budget 减少回放容量失败}
+
+表~\ref{tab:replay} 和图~\ref{fig:replay}(a) 比较同一最高并发下的 FIFO-4、Budget 和 Budget+Slot。Budget 将长任务完成数从 1/13 提升到 8/13，HTTP 错误从 12 次降到 5 次。混合负载中，Budget 两轮都完成了更多任务，但完整任务吞吐仍低于调优 FIFO-1。在长任务和两轮混合负载中，按请求执行区间汇总的在途 prompt 与输出 token 总量峰值约为池容量的 93--94\%，Budget 仍遇到容量错误。统计优先使用后端报告的 token 数。缺失时，prompt 使用估算值，输出按零计。闲置 slot 保留的 KV 也可能占用池空间。混合负载能命中自身上步历史的步骤也只有 3--5\%，每步重算量接近 FIFO-1。FIFO-4 的混合吞吐看起来较高，其批次只完成了略多于一半的任务。
+
+\subsection{Budget+Slot 的吞吐收益随负载变化}
+
+Budget+Slot 与 FIFO-1 均完成全部任务。Budget+Slot 的两轮混合负载完整任务吞吐高 45\% 和 40\%，长任务高 56\%。混合负载命中自身上一步历史的步骤升至 94--95\%，每步新计算的 prompt 从约 3,900 tokens 降至约 600，见图~\ref{fig:replay}(b)。开放到达试验中，每分钟 1、2、4 个混合任务下，两组均完成 25/25，Budget+Slot 吞吐增幅分别为 6\%、34\% 和 43\%。到达稀疏时，吞吐接近提交速率，收益主要体现为时延降低。三档的任务 E2E P95 分别从 425、678、958 秒降至 228、292、501 秒。
+
+复用也改变了等待分布。闭环混合负载中，Budget+Slot 让长任务更早完成，短任务平均 E2E 却从 153 和 185 秒增至 236 和 319 秒。已有长历史的任务优先获得增长空间，新任务因此可能延迟准入。开放到达中，每分钟 4 个任务时短任务平均 E2E 从 140 秒升至 156 秒，较低速率下短任务平均 E2E 则下降。
+
+短任务单独运行时，各策略均完成全部任务。Budget+Slot 减少了短任务的重复预填充，吞吐与 FIFO-1 接近，低于 FIFO-2。Budget+Slot 同时改变准入、缓存位置与回收，测得的增益是组合效果。该策略每次准入决策平均 58--71~$\mu$s，P99 不超过 302~$\mu$s，其余回放策略平均 21--38~$\mu$s。各场景共清除 slot 8--46 次，单次平均 16--311 毫秒。回放未取得显存采样，容量分析依据后端事件、完成率及请求 token 统计。
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{figures/online.pdf}
+\caption{真实在线任务。(a)(b) 24 个开发任务同时到达的压力诊断；HTTP 为容量相关请求尝试数。(c)(d) 两轮 held-out 近饱和混合配对，每组 12 个任务均取得评分。两种评估的样本范围单独计算。}
+\label{fig:online}
+\end{figure*}
+
+\subsection{在线压力诊断验证容量保护作用}
+
+图~\ref{fig:online}(a)(b) 中，Budget 的 400 条网关请求记录有 246 条出现预算等待，最高准入预留为 117,923／117,964 tokens。Budget 与 FIFO-16 的峰值在途请求分别为 14 和 16。相对同一并发上限的 FIFO，预算将后端容量事件从 8 次降至 1 次、容量 HTTP 错误尝试从 128/468 降至 9/400。FIFO-16 的容量错误波及 20 个任务，5 个最终没有评分。Budget 的容量错误波及 6 个任务，最终全部获得评分。
+
+Budget 成功 9/24，FIFO-16 成功 7/24。按实际批次时间，两组分别为 0.237 与 0.157 个成功任务/分钟。调优 FIFO-8 没有容量错误，成功 10/24，实际成功吞吐为 0.265 任务/分钟。其 E2E P95 为 28.3 分钟，Budget 为 37.7 分钟。三组显存峰值仍接近 22.84 GiB。该结果表明，相对于宽松并发的 FIFO，预算可以缓解在线突发压力，仍有一次容量失败，且没有显示出相对已调优 FIFO-8 的优势。
+
+\subsection{独立在线任务衡量了低竞争下的代价}
+
+线上 held-out 的 180 次执行中，176 次获得有效评分，65 次成功。两轮近饱和混合中，Budget、调优 FIFO-8、FIFO-16 的成功数在 seed 401 分别为 6、7、4，在 seed 402 分别为 4、3、4，见图~\ref{fig:online}(c)。两轮 Budget 与 FIFO-8 各成功 10/24。按相同任务实例配对，5 个实例在两个策略下都成功，5 个仅 Budget 成功，5 个仅 FIFO-8 成功，9 个都未成功。Budget 在两轮的任务 P95 分别为 606.5、929.6 秒，FIFO-8 为 590.6、584.4 秒。不同运行产生的推理和工具轨迹可变，因此保留种子内比较，并将差异视为描述性结果。
+
+其他三个在线配对各运行一次。按 Budget、FIFO-8、FIFO-16 的顺序，低到达率混合分别成功 6、2、3 个任务，近饱和短任务为主分别成功 3、4、5 个，突发混合分别成功 5、6、3 个，各条件计划提交 12 个任务。成功数排序随场景变化，三组配对的 Budget 均未触发预算等待。
+
+五个预算条件的最高准入预留仅达到有效预算的 82.1\%，没有因预算等待的请求。准备准入的模板化与计数耗时 P95 为 73.0--83.5 毫秒。990 个可比较请求的估算 prompt 数与后端一致，生成量仍有 8 次超过固定预留。长任务在两轮中由 Budget 和 FIFO-8 各成功 5/12，两个种子中的长任务尾延迟变化方向不同。压力诊断观测到了明显的预算等待，但现有样本不足以衡量此时的长任务公平性。
+
+\subsection{Budget 与调优 FIFO-8 的差异}
+
+\textbf{两轮 held-out 中，FIFO-8 已经很少阻塞可运行请求。} Seed 401 和 402 的 FIFO-8 条件中，采样峰值分别只有 6、4 个在途请求，网关排队 P95 分别为 0.81、0.87 毫秒。Budget 的并发上限虽为 16，但两轮都没有因预算不足而等待，也没有容量失败可以避免。此时增加可用并发没有稳定地增加成功任务。在线预算版本保持相同的缓存配置和请求级 FIFO，回放 Budget+Slot 的固定 slot 复用收益也未包含在这个对照中。
+
+\textbf{突发时，较短的网关等待没有转化为更多成功任务。} 压力诊断中，Budget 的采样峰值从 FIFO-8 的 8 增至 14，网关等待 P95 从 78.6 降至 55.2 秒。FIFO-8 和 Budget 的批次耗时接近，分别为 37.7 和 37.9 分钟，成功数分别为 10 和 9。Budget 仍有一次容量事件和 9 次相关 HTTP 错误尝试，FIFO-8 没有容量错误。较宽的并发空间缩短了这次实验的网关排队，但端到端结果还包含推理、工具交互、失败重试和任务评分。
+
+\textbf{计数开销和在线工作量变化处在不同量级。} 两轮近饱和配对中，每个 Budget 任务累计的模板化与计数耗时最多约 3.6 秒。Seed 402 中，Budget 的任务 P95 高出 345.2 秒，同组还执行了 231 次 Agent 请求、生成约 153.6k tokens，FIFO-8 则为 213 次、123.2k tokens。计数开销可以直接量化，但两组的生成和工具轨迹不同，这些日志不足以把整个尾延迟差异分解到调度、模型生成和外部等待。
+
+\section{项目经验与有效性}
+\label{sec:lessons}
+
+\textbf{显存峰值不足以定位逻辑容量。} 初始分析跟踪设备显存和请求吞吐，但显存维持在约 22.84 GiB 时仍发生相关请求错误。团队改为对齐 llama.cpp 分配日志、任务状态、请求重试和在途 token 预留。把一个后端事件与多个错误尝试分开计数后，才能说明失败波及了多少完整任务。回放中较宽松的 FIFO 看起来可能很快，实际是部分任务提前失败。报告此类批次时先交代完成数，再解释墙钟和成功吞吐。
+
+\textbf{只加预算解决了一部分问题。} 仅用请求预算减少了回放的容量失败，但仍有任务失败，混合负载的完整任务吞吐也低于调优的低并发。通过检查每个后续步骤的新计算 token 数，我们将设计扩展到任务级工作集和固定 slot，减少任务历史重算。回放收益给出了改动方向，短载荷和稀疏到达的结果则帮助界定其适用范围。
+
+\textbf{Budget+Slot 的首个版本仍会耗尽容量。} 开发集上它只完成 17/25，后端两次在较大任务结束后耗尽容量，而此时网关记录的总预留为 30,268 和 30,073 tokens，均低于 31,129 的有效预算。账面与实际不符的原因是 llama.cpp 会保留 slot 的旧上下文，直到新请求开始处理 prompt 才清除，新任务接手刚空出的大 slot 时，旧内容与新请求会短暂共存。我们在模拟后端中加入这一延迟清除行为，按真实运行的任务顺序复现了 17/25，再加入接手前显式清除旧 slot 和常驻任务的增长余量后，模拟的 10 种任务顺序全部完成，真实开发集也恢复到 25/25，此后的回放 Budget+Slot 运行均无失败。准入记账需要对齐后端实际释放 KV 的时机，不能只依据请求的开始和结束。
+
+\textbf{真实任务为评估提供不同的约束。} 最初的独立在线负载能看到估算成本，却没有触发预算门槛，因此增加了复用 Phase 1 开发任务的同步到达诊断。长实验还遇到 pod 回收。冻结任务 ID、到达时间、参数和源码，每个条件单独保存完成记录，使实验可以从未完成的条件继续，并保留已完成的结果。在线任务的外部用户模拟器和工具路径会引入变化，比较时应保留任务清单、配对种子以及有效评分的覆盖。
+
+压力诊断仅一个种子并复用开发任务，两轮独立在线主比较也只有有限的任务实例。相同种子的在线模型仍可能产生不同长度的输出和工具调用，E2E 尾延迟只作描述。回放的混合负载使用两个种子，其余场景各运行一次。固定 slot 还没有在真实在线任务中测试，回放和在线的吞吐口径、共享池容量、llama.cpp 版本及输出方式不同，不做跨实验的绝对吞吐比较。
+
+\section{相关工作}
+
+vLLM 的 PagedAttention 用分页支持灵活的 KV 分配与共享，SGLang 的 RadixAttention 利用共享前缀减少预填充~\cite{vllm,sglang}。本项目使用固定容量的 llama.cpp 后端，网关通过请求准入和 slot 接口管理使用量。
+
+PKAS 根据预测的 KV 需求做批处理调度~\cite{pkas}。WAIT 基于内存约束构造准入阈值，并以 Nested WAIT 处理输出长度未知的情形~\cite{wait}。Budget 使用同一后端模板计数和固定生成余量，可以在现有推理接口前部署。
+
+InferCept 在工具中断期间管理 KV，权衡保留、转移和重算~\cite{infercept}。Continuum 在工具调用期间按 KV 重载成本和预计排队代价设定保留时间~\cite{continuum}。Budget+Slot 依据任务到达顺序和工作集容量决定保留与驱逐，并在回放中量化重算与短任务等待。Agentix 把多次 LLM 调用视为程序，在程序层做优先级和抢占~\cite{agentix}。我们的在线评价使用 \tauBench 的交互工具环境与 Verified 任务~\cite{tau2,verified}。
+
+\section{结论}
+
+固定并发只给请求数设上限，任务历史增长和闲置 KV 仍可能耗尽共享池。Budget 在回放和在线压力诊断中均缓解了高并发 FIFO 的容量失败。线上压力较低时，调优 FIFO-8 已能承载实测请求，Budget 增加了计数开销，在两轮独立近饱和配对中没有增加成功任务。回放中，Budget+Slot 在共享池紧张且历史可复用时提升完整任务吞吐，短任务单独运行时收益很小，混跑时短任务可能等待更久。
+
+后续应在相同真实工作流中在线验证 Budget+Slot，同时比较任务成功、容量事件和长短任务尾延迟。公平性可测试短任务优先与等待时间上限，确保长任务能够持续推进。若后端提供逐 slot 的实际 KV 占用，可用它校准增长余量和回收触发条件。
+
+\clearpage
+\begin{thebibliography}{99}
+\bibitem{vllm} Woosuk Kwon et al. Efficient Memory Management for Large Language Model Serving with PagedAttention. SOSP, 2023. \href{https://arxiv.org/abs/2309.06180}{arXiv:2309.06180}.
+\bibitem{sglang} Lianmin Zheng et al. SGLang: Efficient Execution of Structured Language Model Programs. 2024. \href{https://arxiv.org/abs/2312.07104}{arXiv:2312.07104}.
+\bibitem{pkas} Jie Ye et al. PKAS: Predictive KVCache-Aware Scheduling for Faster LLM and Transformer Inferences. HPDC, 2026. \href{https://doi.org/10.1145/3806645.3807819}{DOI}.
+\bibitem{wait} Ruicheng Ao et al. Optimizing LLM Inference: Fluid-Guided Online Scheduling with Memory Constraints. 2025. \href{https://arxiv.org/abs/2504.11320}{arXiv:2504.11320}.
+\bibitem{infercept} Reyna Abhyankar et al. InferCept: Efficient Intercept Support for Augmented Large Language Model Inference. ICML, 2024. \href{https://proceedings.mlr.press/v235/abhyankar24a.html}{PMLR}.
+\bibitem{continuum} Hanchen Li et al. Continuum: Efficient and Robust Multi-Turn LLM Agent Scheduling with KV Cache Time-to-Live. 2025. \href{https://arxiv.org/abs/2511.02230}{arXiv:2511.02230}.
+\bibitem{agentix} Michael Luo et al. Agentix: An Efficient Serving Engine for LLM Agents as General Programs. NSDI, 2026. \href{https://www.usenix.org/conference/nsdi26/presentation/luo}{USENIX}.
+\bibitem{tau2} Victor Barres et al. $\tau^2$-Bench: Evaluating Conversational Agents in a Dual-Control Environment. 2025. \href{https://arxiv.org/abs/2506.07982}{arXiv:2506.07982}.
+\bibitem{verified} Amazon AGI. $\tau^2$-Bench-Verified. \href{https://github.com/amazon-agi/tau2-bench-verified}{Dataset and benchmark repository}.
+\end{thebibliography}
+
+\end{document}

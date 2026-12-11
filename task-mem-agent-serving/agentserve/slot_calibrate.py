@@ -24,14 +24,14 @@ from .common import append_jsonl, read_jsonl
 from .profile import resource_samples, stop_process, wait_ready
 
 
-def sample_workers_and_gateway(stop, out, root_pid):
+def sample_workers_and_gateway(stop, out, root_pid, *, gateway='http://127.0.0.1:8001'):
     root = psutil.Process(root_pid)
     with httpx.Client(timeout=2) as client:
         while not stop.is_set():
             start = time.perf_counter()
             record = {'epoch': time.time()}
             try:
-                response = client.get('http://127.0.0.1:8001/scheduler/status')
+                response = client.get(f'{gateway}/scheduler/status')
                 response.raise_for_status()
                 record['gateway'] = response.json()
             except (httpx.HTTPError, ValueError):

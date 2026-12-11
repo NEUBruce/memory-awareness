@@ -73,7 +73,7 @@ def wait_ready(url, proc):
     raise RuntimeError('Backend readiness timeout')
 
 
-def resource_samples(stop, out, instance):
+def resource_samples(stop, out, instance, *, upstream='http://127.0.0.1:8080'):
     keys = ['id', 'n_ctx', 'is_processing', 'id_task', 'n_prompt_tokens',
             'n_prompt_tokens_processed', 'n_prompt_tokens_cache']
     with httpx.Client(timeout=2) as client:
@@ -89,7 +89,7 @@ def resource_samples(stop, out, instance):
             from .gpu import gpu_sample
             record.update(gpu_sample())
             try:
-                slots = client.get('http://127.0.0.1:8080/slots')
+                slots = client.get(f'{upstream}/slots')
                 slots.raise_for_status()
                 record['slots'] = [{**{k: s.get(k) for k in keys},
                                     'n_decoded': (s.get('next_token') or [{}])[0].get('n_decoded')}

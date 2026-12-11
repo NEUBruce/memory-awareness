@@ -1,0 +1,686 @@
+% Standalone English draft. Compile from this directory with latexmk -pdf final-report.en.tex.
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+% ---- page layout: 7in x 9in text block, centred on letter paper ----
+\usepackage[letterpaper,total={7in,9in},
+            columnsep=0.3in,includefoot,centering]{geometry}
+\IfFileExists{newtxtext.sty}{\usepackage{newtxtext,newtxmath}}{\usepackage{mathptmx}}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+% 10pt type on 12pt leading: article's [10pt] option already sets \baselineskip=12pt
+
+% ---- content packages ----
+\usepackage{graphicx,amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{etoolbox}
+\usepackage[hidelinks]{hyperref}
+\usepackage[capitalise]{cleveref}
+
+% ---- headings in the sample's style ----
+%   1. INTRODUCTION   (centred, bold, upper case)
+%   2.1. Subsection   (bold, left)
+%   4.1.1. Subsub     (italic, left)
+\usepackage{titlesec}
+\renewcommand{\thesection}{\arabic{section}}
+\titleformat{\section}{\centering\normalsize\bfseries}{\thesection.}{0.5em}{\MakeUppercase}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection.}{0.5em}{}
+\titleformat{\subsubsection}{\normalsize\itshape}{\thesubsubsection.}{0.5em}{}
+\titlespacing*{\section}{0pt}{10pt plus 2pt minus 2pt}{6pt plus 1pt}
+\titlespacing*{\subsection}{0pt}{8pt plus 2pt minus 2pt}{4pt plus 1pt}
+\titlespacing*{\subsubsection}{0pt}{6pt plus 2pt minus 2pt}{3pt}
+
+% ---- captions: bold "Fig. 1." and "Table 1." ----
+\usepackage[font=small,labelfont=bf,labelsep=period,skip=4pt]{caption}
+\captionsetup[figure]{name=Fig.}
+\crefname{figure}{Fig.}{Figs.}
+\Crefname{figure}{Fig.}{Figs.}
+
+% ---- references are a numbered last section: "8. REFERENCES" ----
+\renewcommand{\refname}{References}
+\patchcmd{\thebibliography}{\section*{\refname}}{\section{\refname}}{}{}
+
+% ---- spacing ----
+\setlist{nosep,leftmargin=*}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{12pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\abovecaptionskip}{3pt}
+\setlength{\belowcaptionskip}{0pt}
+
+% ---- helpers ----
+\newcommand{\tautwo}{$\tau^2$-Bench}
+\newcommand{\llamacpp}{\texttt{llama.cpp}}
+\newcommand{\kmax}{K_{\max}}
+
+% \figbox{file}{width}: includes figs/<file>, or a grey placeholder box if it is missing
+\newcommand{\figbox}[2]{%
+  \IfFileExists{figs/#1}%
+    {\includegraphics[width=#2]{figs/#1}}%
+    {\fbox{\parbox[c][0.45#2][c]{\dimexpr#2-2\fboxsep-2\fboxrule\relax}{\centering\small\color{gray}%
+      missing: \texttt{figs/\detokenize{#1}}}}}}
+
+\setlength{\emergencystretch}{1em}
+\raggedbottom
+\pagestyle{plain}  % page numbers at the bottom
+
+% Title in the sample's style: upper case, centred, no extra rule.
+\title{\vspace{-0.28in}\large\bfseries CSE 291A: MEMORY-AWARE AGENT EDGE SERVING}
+\author{\normalsize Haonian Luo, Ruolan Xie, Minghao Pan \\
+  \normalsize Group option-1-group-20, UC San Diego}
+\date{\vspace{-0.3in}}
+
+% Abstract heading "ABSTRACT" (centred, bold) like the sample
+\renewenvironment{abstract}%
+  {\begin{center}\normalsize\bfseries ABSTRACT\end{center}\vspace{-0.6em}}%
+  {\par}
+
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Multi-step agents repeatedly submit growing conversation histories. A fixed
+request limit can admit several long contexts that exhaust a shared
+key--value (KV) cache pool and cause tasks to fail after substantial work.
+We first characterize this failure mode with trace replay and live
+\tautwo{} tasks. We then build two policies for \llamacpp{}. \emph{Budget} admits FIFO
+requests against a token budget. \emph{Budget+Slot} additionally accounts
+for task history and binds each admitted task to a slot in replay. In a live burst of 24 tasks, Budget
+reduces backend capacity events from 8 to 1 relative to FIFO at the
+same concurrency cap. In replay, Budget+Slot completes every task and
+improves mixed- and long-workload throughput over tuned FIFO-1 by
+40--45\% and 56\%, respectively. In two held-out live mixed pairs, Budget
+and tuned FIFO-8 each succeed on 10 of 24 tasks. The live gate never binds
+in these pairs, although the gateway still pays for token counting.
+Capacity protection depends on actual KV contention, and replay speedups
+depend on the amount of reusable history.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+An agent can issue many model requests to complete one user task. Tool
+results and user messages become part of the next prompt, and the backend
+can retain their KV state while the agent waits for a tool or simulator.
+The number of active requests therefore obscures two sources of memory
+pressure: growing contexts and histories held between requests. Additional
+generated tokens, including reasoning tokens when thinking is enabled,
+increase pressure during decoding.
+
+We ask whether token-based admission can protect a fixed-size shared pool
+without sacrificing successful tasks, and whether keeping each task's
+history on one slot can reduce repeated prefill. Controlled replay fixes the
+request sequences to measure admission and reuse. Live \tautwo{}-Verified
+runs retain tool and user interactions and provide end-to-end task scores.
+
+We make three contributions.
+\begin{itemize}
+\item A Phase~1 study of how concurrency, workload mix, prefix caching, and
+      tool waits affect capacity and task completion.
+\item A request-budget gateway and a task-aware slot policy that accounts
+      for retained histories and handles delayed KV reclamation.
+\item A comparison against fixed concurrency chosen on development
+      workloads, covering replay arrival rates and mixes, held-out live
+      tasks, and a live burst designed to exercise the budget.
+\end{itemize}
+
+\section{Related Work}
+\label{sec:related}
+
+\textbf{KV management.} vLLM's PagedAttention supports flexible KV
+allocation and sharing through paging~\cite{vllm}. SGLang's RadixAttention
+shares prefixes to avoid repeated prefill~\cite{sglang}. We use a fixed
+\llamacpp{} pool and control requests and slot placement through its
+existing interfaces.
+
+\textbf{Admission.} PKAS forecasts KV demand to decide when to batch new
+requests~\cite{pkas}. WAIT derives admission thresholds under memory
+constraints, and Nested WAIT extends the approach to unknown output
+lengths~\cite{wait}. Our Budget policy (\cref{sec:budget}) uses the backend's prompt count and a fixed
+generation reserve at the gateway.
+
+\textbf{Agent serving.} InferCept weighs the costs of retaining,
+transferring, and recomputing KV during external calls~\cite{infercept}.
+Continuum uses a time-to-live policy informed by reload cost and queuing
+delay~\cite{continuum}. Agentix schedules multi-call programs using
+program state~\cite{agentix}. Our Budget+Slot policy (\cref{sec:pinning}) makes retention and eviction
+decisions using task arrival order and the working-set size.
+\tautwo{} and its Verified variant provide interactive tool
+environments and task scoring~\cite{tau2,verified}.
+
+\section{Background: Phase 1 Findings}
+\label{sec:background}
+
+\begin{table}[!t]
+  \centering
+  \caption{Phase~1 replay with a 32,768-token shared pool. Cells show
+  completed/failed tasks in the common 60--360\,s window.}
+  \label{tab:phase1}
+  \begin{tabular}{@{}lrrr@{}}
+    \toprule
+    Concurrency & Short & Long & Mixed \\
+    \midrule
+    $K=1$ & 25/0 & 4/0 & 10/0 \\
+    $K=2$ & 32/0 & 4/0 & 9/0 \\
+    $K=4$ & 27/0 & 2/8 & 8/4 \\
+    $K=8$ & 0/120 & 0/120 & 0/120 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{The useful concurrency range depends on the workload.}
+In \cref{tab:phase1}, short tasks tolerate $K=4$ within the common replay
+window, while long tasks complete only 2 tasks and fail 8.
+Long-task failures occur at steps 8--21. Across the full long-task run,
+about 85\% of API-reported tokens belong to tasks that eventually fail,
+including prompt tokens served from cache. Admission must account for
+context growth after the first request.
+
+\textbf{Reuse matters when tool waits can be covered.} Disabling prefix
+caching at $K=2$ on mixed replay lowers reported prompt-plus-output
+throughput from about 3,939 to 1,958 tokens/s and task throughput from
+1.8 to 0.6 tasks/min. In a separate replay sweep, adding 2\,s per tool wait
+leaves throughput at 1.8 tasks/min with 12 closed-loop agents. In a live
+run with 8 tasks and 8 request positions, increasing the extra
+tool wait from 0 to 5\,s raises the fraction of samples with no busy slots
+from 1.8\% to 15.1\%. Other ready work can fill these gaps.
+
+\textbf{Device memory masks logical pressure.} In a live batch of 24
+development tasks with 16 slots and a 131,072-token pool, FIFO-16 encounters
+7 backend capacity events and 112 related HTTP error attempts, and 6
+tasks lack a valid score. At $K=12$ with the same slot count and pool,
+a later development condition also sees 1 capacity event and 12 related
+HTTP attempts. Retries recover all scores (24/24). The shared pool can
+therefore become a bottleneck below the 16-slot limit. Across three paired
+seeds, $K=12$ showed no stable success-goodput advantage over $K=8$ in
+Phase~1. The Phase~2 development sweep tested $K=4,8,16$. Peak device
+allocation stays near 22.84\,GiB.
+The preallocated pool makes backend events and token demand more informative
+than peak device allocation for diagnosing capacity failures.
+
+\section{Design}
+\label{sec:design}
+
+\begin{figure}[!t]
+  \centering
+  \figbox{architecture.pdf}{\linewidth}
+  \caption{Model requests pass through the gateway. FIFO-K uses a request
+  cap, Budget adds a token gate, and Budget+Slot prioritizes admitted tasks
+  and manages slot residency in replay.}
+  \label{fig:arch}
+\end{figure}
+
+\Cref{fig:arch} shows the request path. We distinguish the driver's limit
+on running tasks $N$, the gateway's request cap ($K$ for FIFO-K and $\kmax$ for Budget policies), and the
+backend's slot count $S$. A task can be active in the driver while its
+agent waits for a tool and holds no request position.
+
+\begin{table*}[!t]
+  \centering
+  \caption{Phase~2 configurations on Blackwell MIG 1g.24gb. The live stress
+  diagnostic uses development tasks.}
+  \label{tab:setup}
+  \begin{tabularx}{\textwidth}{@{}p{.17\textwidth}*{2}{>{\raggedright\arraybackslash}X}@{}}
+    \toprule
+    Setting & Trace replay & Live tasks \\
+    \midrule
+    Runtime & Qwen3-8B~\cite{qwen3} Q4\_K\_M, \llamacpp{} \texttt{785322d17},
+    16 slots, 32,768-token pool, thinking off
+    & Same quantized model, \llamacpp{} \texttt{2cbca389f}, 16 slots,
+    131,072-token f16 pool, up to $N=24$ concurrent tasks, thinking on,
+    tools and user simulator enabled \\
+    Policies & Tuned FIFO-1, FIFO-2, FIFO-4, Budget ($\kmax=4$),
+    Budget+Slot ($\kmax=4$)
+    & Tuned FIFO-8, FIFO-16, Budget ($\kmax=16$) \\
+    Workload & 25 held-out airline traces (13 long, 12 short), two seeds
+    for closed-loop mixed load, and Poisson arrivals at 1, 2, and 4 tasks/min
+    & 15 held-out conditions and 180 executions in airline, retail, and
+    telecom, plus a separate simultaneous-arrival diagnostic with 24 tasks \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+\textbf{FIFO-K} admits requests in arrival order under a fixed cap, for
+example FIFO-8. \textbf{Budget} adds a token gate to that queue.
+\textbf{Budget+Slot} also accounts for retained history and binds tasks
+to slots.
+
+\subsection{Request-level token admission}
+\label{sec:budget}
+
+Phase~1 motivates the capacity condition
+$T_{\mathrm{resident}}+\Delta T_{\mathrm{prompt}}+
+T_{\mathrm{headroom}}\le C_{\mathrm{pool}}$.
+Budget approximates it using an active-request ledger and fixed headroom.
+A request $r$ reserves $W(r)=P(r)+G$, where $P(r)$ is the full rendered prompt
+and $G$ covers generated tokens, including thinking. When fewer than $\kmax$
+requests are active, the queue head is eligible if
+\begin{equation}
+  \sum_{i\in A}W(i)+W(r)\le B,\qquad B=C-M.
+  \label{eq:budget}
+\end{equation}
+Here $A$ is the set of active requests, $C$ is pool capacity, and $M$ is
+headroom for idle history and estimation error. We debit the full prompt
+before knowing how much prefix caching will save. A request that exceeds
+$B$ is eligible to run alone.
+
+\subsection{Task-level admission and slot binding}
+\label{sec:pinning}
+
+Budget+Slot adds other idle tasks' retained histories to the trial
+working set. To start a new task, the gateway also allows 1,024 tokens of
+growth per existing resident task. A task keeps its slot across steps when
+possible, so its next prompt can reuse history. The scheduler follows
+the procedure below.
+\begin{enumerate}
+\item Consider admitted tasks first, ordered by arrival within each class.
+\item Check the request cap and add the active, candidate, and idle KV
+      terms.
+\item For a new task, include growth headroom for resident tasks.
+\item When an admitted task needs space or a slot, consider evicting
+      later-arriving idle tasks, newest first.
+\item Wait if the request still does not fit. Reuse the task's slot if
+      available.
+\item On taking over an idle slot, clear its old context if it exceeds the
+      new request's reservation.
+\item Bind the slot, record the reservation, and dispatch.
+\end{enumerate}
+An evicted task keeps its arrival order and recomputes its history on
+resumption. A later ready request can pass an admitted request blocked on
+memory only when earlier tasks alone leave too little space for the
+blocked request. An oversized request can run alone after clearing other
+idle histories.
+
+\section{Implementation}
+\label{sec:impl}
+
+The live gateway renders each request through the backend's
+\texttt{/apply-template} endpoint, then calls \texttt{/tokenize}. This
+captures tool definitions, tool outputs, and the generation prefix.
+The gateway preserves queue order during estimation and releases the
+reservation when the upstream request ends. When upstream termination
+cannot be confirmed, it retains the reservation and pauses dispatch.
+Estimation failures fall back to a per-request upper bound. Live runs
+use $G=2{,}500$ and $M=\lceil0.10C\rceil$, leaving $B=117{,}964$ tokens.
+
+The replay gateway estimates the first prompt from its character count.
+For later steps, it adds a character-based estimate of the new messages
+to the latest backend prompt count. Replay uses $G=512$ and 5\% headroom.
+Budget+Slot tracks the retained context at step completion. The gateway
+sets \texttt{id\_slot} and sends a \texttt{POST} to the slot's
+\texttt{?action=erase} endpoint before dispatch when clearing is
+required. It also clears residual contexts from finished tasks when
+they would put the working set over budget. All replay policies use
+the same backend cache configuration. The FIFO-K and Budget policies
+leave slot placement to the backend.
+The project repository is \url{https://github.com/NEUBruce/memory-awareness}~\cite{projectrepo}.
+
+\section{Evaluation}
+\label{sec:eval}
+
+\subsection{Setup}
+
+\begin{figure*}[!t]
+  \centering
+  \figbox{replay.pdf}{\textwidth}
+  \caption{Replay results. (a) All three policies have a request cap of
+  four. (b) Both policies complete all mixed tasks. The metric counts
+  newly computed prompt tokens on successful requests with prior history.}
+  \label{fig:replay}
+\end{figure*}
+
+\textbf{Replay.} The client issues the recorded request sequence, with
+a 0.5\,s pause after tool results and 3.5\,s after replies to the user.
+Each task runs once per condition. Twelve agents draw from the task list
+in closed-loop tests. Open-loop tests submit the same mixed workload with
+Poisson arrivals. Each run ends after the workload terminates or 45 minutes
+elapse. In development, FIFO-1 completes 25/25 and FIFO-2 completes
+23/25, so we select FIFO-1 as the fixed baseline and retain FIFO-2 for
+comparison with the earlier Phase~1 choice. FIFO-2 also completes
+23/25 under the Phase~1 launch settings.
+
+\textbf{Live.} The driver permits up to 24 tasks. Development runs
+compare FIFO at $K\in\{4,8,16\}$ and two Budget candidates with
+$\kmax=16$ and generation reserves of 1,600 or 2,500 tokens. Each candidate
+runs at 0.25 and 1 task/min on the same 12 mixed development tasks per
+rate. All 120 executions receive a score and none encounters a KV
+allocation failure. Averaging success goodput equally across rates
+selects FIFO-8 among fixed policies and a 2,500-token reserve among
+Budget policies (\cref{tab:dev-detail}). Held-out pairs share tasks,
+arrival times, seeds, model settings, and scoring rules. We run low-rate
+mixed, near-saturation mixed, near-saturation short-heavy, and bursty
+mixed workloads. The short-heavy workload increases the number of short
+tasks from 6 to 9 out of 12 while keeping arrival times. The bursty
+workload keeps the same average arrival rate and clusters arrivals into
+3 batches. We stratify task length by expected action count before
+execution. Near-saturation mixed uses seeds 401 and 402. The other
+scenarios use seed 401. The stress diagnostic submits 24 Phase~1
+development tasks at time zero, 8 per domain.
+
+\textbf{Metrics.} Replay completion requires every recorded step to
+finish. Its throughput divides completed tasks by actual batch minutes,
+and we compare batch time directly only at equal completion. The
+run-to-completion protocol avoids the Phase~1 window's bias toward
+shorter tasks when late failures occur. Online success divides successful
+scored tasks by all scheduled tasks. We report goodput over a common
+observation window within each live pair (scheduled arrival window plus
+60 minutes), and actual batch goodput for
+the stress diagnostic. Task end-to-end (E2E) latency runs from scheduled
+arrival to termination. We count backend capacity events separately
+from capacity-related HTTP attempts because one event can trigger several
+failed attempts. Scoring coverage helps interpret latency when tasks
+terminate early.
+
+\subsection{Replay: capacity protection and history reuse}
+
+\begin{table*}[!t]
+  \centering
+  \caption{Closed-loop replay. Mixed uses seed 0 here. Long and short each
+  have one run. The three workload columns report completed/planned tasks
+  and completed tasks per minute. The final column reports new prompt
+  tokens per successful mixed-workload step with history.}
+  \label{tab:replay}
+  \begin{tabular*}{.95\textwidth}{@{\extracolsep{\fill}}lrrrr@{}}
+    \toprule
+    Policy & Long & Mixed & Short & New tokens/step (mixed) \\
+    \midrule
+    FIFO-1      & 13/13, 0.73 & 25/25, 1.24 & 12/12, 5.18 & 3,957 \\
+    FIFO-2      & 11/13, 0.51 & 23/25, 1.14 & 12/12, 6.33 & 3,155 \\
+    FIFO-4      & 1/13, 0.16  & 13/25, 1.48 & 12/12, 5.59 & 1,291 \\
+    Budget      & 8/13, 0.40  & 22/25, 0.83 & 12/12, 5.61 & 3,704 \\
+    Budget+Slot & 13/13, 1.13 & 25/25, 1.81 & 12/12, 5.14 & 579 \\
+    \bottomrule
+  \end{tabular*}
+\end{table*}
+
+At the same cap of 4, Budget raises long-task completion from 1/13 to
+8/13 and reduces HTTP errors from 12 to 5
+(\cref{tab:replay,fig:replay}). It completes more mixed tasks than FIFO-4
+in both seeds (22/25 and 21/25, versus 13/25 in each FIFO-4 run),
+but its mixed throughput remains below FIFO-1. Across
+the long and two mixed runs, the peak sum of prompt and output tokens for
+overlapping requests is about 93--94\% of pool capacity, and Budget still
+encounters allocation failures. This peak is reconstructed from dispatch
+and completion intervals using reported prompt and output counts. If
+usage is missing, the script uses the estimated prompt count and zero
+output tokens. Idle histories can still consume pool space. Only 3--5\%
+of Budget's mixed follow-up requests reuse their own previous prompt.
+They recompute 3,704 and 4,497 prompt tokens per step, close to
+FIFO-1's 3,957 and 3,866.
+FIFO-4's apparently high mixed throughput covers just over half the
+planned batch.
+
+Budget+Slot and FIFO-1 complete every task. Budget+Slot increases
+throughput by 45\% and 40\% on the two mixed seeds and by 56\% on long
+tasks. Reuse of a task's previous prompt rises to 94--95\%, cutting new
+prompt tokens per mixed step from about 3,900 to about 600.
+Budget+Slot changes admission, slot placement, and reclamation together.
+The experiment measures their combined effect.
+
+\subsection{Replay: arrival rate, workload mix, and waiting}
+
+At 1, 2, and 4 arrivals/min, both policies complete all 25 mixed tasks.
+Budget+Slot raises actual throughput over FIFO-1 by 6\%, 34\%, and 43\%.
+At the lowest rate, throughput approaches the arrival rate and most of
+the gain is in latency. Task E2E P95 falls from 425, 678, and 958\,s to
+228, 292, and 501\,s at the three rates.
+
+Slot retention changes who waits. In closed-loop mixed replay, short-task
+mean latency rises from 153 and 185\,s to 236 and 319\,s across the two
+seeds. Long-task mean latency falls from about 640\,s in both seeds to
+396 and 355\,s. The scheduler protects the growth
+space of already admitted tasks, which can postpone new short tasks.
+At 4 arrivals/min, the short-task mean rises from 140 to 156\,s. It falls
+at both lower rates. With only short tasks, all policies complete 12/12.
+Budget+Slot cuts new prompt tokens per step from 1,078 to 299,
+but achieves 5.14 tasks/min,
+close to FIFO-1's 5.18 and below FIFO-2's 6.33.
+
+In held-out replay, Budget+Slot averages 58--71\,$\mu$s per decision
+with per-condition P99 at most 149\,$\mu$s. Other policies average
+21--38\,$\mu$s. Budget+Slot performs 8--46 slot erasures per condition.
+Among dispatches that clear slots, the mean time spent on all clears
+for a dispatch ranges from 75 to 311\,ms by condition. Replay capacity
+analysis uses backend events and request token counts because device-memory
+samples are unavailable.
+
+\subsection{Live: stress and held-out tasks}
+
+\begin{figure*}[!t]
+  \centering
+  \figbox{online.pdf}{\textwidth}
+  \caption{Live results. (a)--(b) Simultaneous arrivals of 24 development
+  tasks. HTTP counts refer to capacity-related attempts. (c)--(d) Two
+  held-out near-saturation mixed pairs, with all 12 tasks scored per
+  policy and seed. Markers in (d) follow the legend in (c).}
+  \label{fig:online}
+\end{figure*}
+
+\textbf{Synchronized arrivals exercise the budget.} Of Budget's
+400 logged requests, 246 wait for token admission. Budget wait P95 is
+12.83\,s, and peak reservation reaches 117,923 of the available
+117,964 tokens. Sampled peak active requests are 14 for Budget, 16 for
+FIFO-16, and 8 for FIFO-8. All three peak device allocations stay near
+22.84\,GiB. Against FIFO-16, Budget reduces backend events from 8 to 1
+and related HTTP attempts from 128/468 to 9/400. The events affect
+20 FIFO-16 tasks, 5 of which lack scores, and 6 Budget tasks, all of
+which receive scores. Budget succeeds on 9/24 versus FIFO-16's 7/24,
+with actual-batch goodput of 0.237 versus 0.157 successes/min
+(\cref{fig:online,tab:stress-detail}).
+
+\textbf{Less gateway waiting does not improve success over FIFO-8.}
+Compared with FIFO-8 in the stress diagnostic, Budget lowers gateway
+queue P95 from 78.6 to 55.2\,s. The FIFO-8 and Budget batches take
+37.7 and 37.9\,min, respectively. FIFO-8 has 0 capacity events and
+0 capacity-related HTTP errors, succeeds on 10/24, and has task E2E P95
+of 28.3\,min versus Budget's 37.7\,min. Gateway wait captures only
+one part of task latency, which includes model execution, tool and
+user interaction, and retries.
+
+\textbf{Held-out results vary across workloads.} Across 180 executions,
+176 receive scores and 65 succeed. Budget, FIFO-8, and FIFO-16 succeed
+on 6, 7, and 4 of 12 in seed 401 and on 4, 3, and 4 in seed 402.
+Budget and FIFO-8 each succeed on 10/24. Of the paired instances, 5
+succeed under both, 5 under Budget alone, 5 under FIFO-8 alone, and 9
+under neither. Ordered as Budget, FIFO-8, FIFO-16, the other success
+counts are (6, 2, 3) for low-rate mixed, (3, 4, 5) for short-heavy, and
+(5, 6, 3) for bursty mixed, each out of 12 (\cref{tab:heldout-detail}).
+
+\textbf{Why Budget does not beat tuned FIFO-8.} FIFO-8 peaks at 6 and
+4 active requests in the two near-saturation mixed pairs. Its gateway
+queue P95 is 0.81 and 0.87\,ms. None of the 5 held-out Budget
+conditions waits on the gate, and maximum reservation is 82.1\% of the
+budget. Template rendering and counting take 73.0--83.5\,ms per
+request at P95. Prompt counts match the backend in all 990 comparable
+requests, while 8 outputs exceed the generation reserve. Budget's task
+E2E P95 is 606.5 and 929.6\,s in seeds 401 and 402, versus FIFO-8's
+590.6 and 584.4\,s. In seed 402, the 345.2\,s gap is much larger than
+the maximum of about 3.6\,s in cumulative token-estimation time per
+Budget task. Budget issues 231 model calls and generates about 153.6k
+tokens in that seed, versus 213 calls and 123.2k tokens for FIFO-8.
+These logs cannot isolate the contributions of inference, tool
+interaction, and scheduling to the latency gap. Live Budget uses
+backend-managed caching, so this comparison measures request admission alone.
+
+\textbf{Long-task fairness under pressure remains open.} Over the
+two near-saturation mixed seeds, Budget and FIFO-8 each succeed on
+5 of 12 long tasks. Budget's long-task E2E P95 is lower than FIFO-8's
+in seed 401 (431.7 versus 513.4\,s) and higher in seed 402 (1,009.9
+versus 494.9\,s). Each policy sees only 6 long tasks per seed, and the
+gate never binds in those pairs. The stress diagnostic exercises the
+gate on development tasks, but the samples are too limited to assess
+fairness or head-of-line blocking under live capacity pressure.
+\Cref{tab:length-detail} gives both length strata.
+
+\section{Experience and Lessons Learned}
+\label{sec:lessons}
+
+\textbf{Flat GPU allocation can hide KV exhaustion.} Device allocation
+stays near 22.84\,GiB even when requests fail. Aligning backend allocation
+events, retry logs, task outcomes, and token reservations revealed how
+individual events can affect many tasks. A wider FIFO cap can appear to
+finish a replay batch quickly because requests terminate prematurely.
+We first compare completion counts, then interpret wall time and goodput.
+
+\textbf{Request budgets solved only part of the replay problem.}
+Our first intervention cut allocation failures, yet some tasks still
+failed and mixed throughput stayed below tuned FIFO-1. Profiling new
+prompt tokens at follow-up steps showed that successive requests often
+recomputed their own history. We then added task-level accounting and
+slot binding. Short-task and sparse-arrival runs showed where that extra
+machinery delivered little throughput benefit.
+
+\textbf{Slot release and KV release happen at different times.}
+The first Budget+Slot prototype completed 17/25 development tasks.
+Two allocation failures followed the end of a large task, with recorded
+reservations of 30,268 and 30,073 tokens below the 31,129-token budget.
+\llamacpp{} keeps the old context until it starts processing a new
+prompt on that slot, allowing old KV to overlap the new reservation.
+We reproduced the 17/25 outcome with the observed task order in a mock
+backend that delayed KV release. Adding explicit erasure before reusing
+a slot with large residual context and headroom for resident-task growth
+restored completion in all 10 simulated orderings and in the
+development replay on \llamacpp{} (25/25).
+
+\textbf{A live test needs enough load to exercise admission.} The
+initial held-out runs exposed token-counting overhead but left the gate
+inactive. The separate simultaneous-arrival diagnostic measured capacity
+protection. For reproducibility, we fix task IDs, schedules, seeds,
+parameters, and source versions. We record scoring coverage and
+completion per condition because live tool and simulator interactions vary.
+
+\section{Limitations and Conclusion}
+\label{sec:conclusion}
+
+The live stress diagnostic uses one development seed. Held-out
+scenarios use one paired seed each, except near-saturation mixed, which
+uses two. Live trajectories and tool delays vary across runs. Replay
+fixes input traces and measures completion of the recorded steps.
+Budget+Slot was tested in replay only. We interpret absolute rates
+within each path given their different pool sizes, backend versions,
+generation settings, and goodput definitions.
+
+Token-budget admission reduces capacity failures relative to FIFO at
+the same high request cap. Tuned FIFO-8 already handles the tested
+held-out load with little queueing, and Budget does not increase
+successful task count there. In replay, preserving task history
+improves throughput on long and mixed workloads, with little gain on
+short-only batches and longer waits for some short tasks in mixed
+batches. Next steps are to test Budget+Slot on live tasks, evaluate
+short-task priority with waiting-time safeguards, and use backend
+per-slot occupancy to calibrate headroom and reclamation.
+
+
+\section*{Appendix: Detailed Live Results}
+\captionsetup{hypcap=false}
+
+\noindent\begin{minipage}{\columnwidth}
+\centering
+\captionof{table}{Development selection. Successes out of 12 per rate.
+Mean goodput weights both rates equally.}
+\label{tab:dev-detail}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Policy & 0.25/min & 1/min & Mean goodput \\
+\midrule
+FIFO-4 & 4 & 2 & 0.0373 \\
+FIFO-8 & 2 & 5 & 0.0484 \\
+FIFO-16 & 3 & 2 & 0.0317 \\
+Budget ($G=1{,}600$) & 4 & 1 & 0.0299 \\
+Budget ($G=2{,}500$) & 4 & 3 & 0.0448 \\
+\bottomrule
+\end{tabular}
+\end{minipage}
+
+\smallskip
+The 1,600- and 2,500-token reserves are exceeded in 25/387 and 5/408
+development requests with generation counts, respectively. The wider
+reserve also has higher success goodput.
+
+\smallskip
+\noindent\begin{minipage}{\columnwidth}
+\centering
+\captionof{table}{Stress diagnostic with simultaneous arrivals. Batch
+and E2E times are in minutes. All policies submit 24 tasks.}
+\label{tab:stress-detail}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Metric & FIFO-8 & FIFO-16 & Budget \\
+\midrule
+Peak requests & 8 & 16 & 14 \\
+Backend capacity events & 0 & 8 & 1 \\
+Capacity HTTP attempts & 0/335 & 128/468 & 9/400 \\
+Tasks hit by KV errors & 0 & 20 & 6 \\
+Valid scores & 23 & 19 & 24 \\
+Successful tasks & 10 & 7 & 9 \\
+Batch duration & 37.7 & 44.7 & 37.9 \\
+Successes/min, batch & 0.265 & 0.157 & 0.237 \\
+Successes/min (60 min) & 0.1667 & 0.1167 & 0.1500 \\
+E2E P50 / P95 & 16.9 / 28.3 & 33.7 / 43.8 & 18.5 / 37.7 \\
+\bottomrule
+\end{tabular}
+\end{minipage}
+
+\smallskip
+In the stress diagnostic, 5 of 391 Budget requests with generation
+counts exceed the reserve. The logs do not isolate the cause of its
+remaining capacity event.
+
+\smallskip
+\noindent\begin{minipage}{\columnwidth}
+\centering
+\captionof{table}{Near-saturation mixed pairs by task length. Each
+policy has 12 short and 12 long tasks across both seeds. P95 is in
+seconds, with paired values ordered 401, 402.}
+\label{tab:length-detail}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{Successes} & \multicolumn{2}{c}{Task E2E P95} \\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Policy & Short & Long & Short & Long \\
+\midrule
+Budget  & 5 & 5 & 670.9, 610.5 & 431.7, 1009.9 \\
+FIFO-8  & 5 & 5 & 636.8, 630.0 & 513.4, 494.9 \\
+FIFO-16 & 5 & 3 & 265.4, 734.7 & 227.9, 1093.5 \\
+\bottomrule
+\end{tabular}
+\end{minipage}
+
+\smallskip
+\noindent\begin{minipage}{\columnwidth}
+\centering
+\captionof{table}{Held-out live results. Each policy has 12 tasks per
+row. Cells show scored/successful tasks (top), then goodput (tasks/min)
+and task E2E P95 (s). Counts use each pair's shared observation window.}
+\label{tab:heldout-detail}
+\small
+\setlength{\tabcolsep}{2pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Workload & Budget & FIFO-8 & FIFO-16 \\
+\midrule
+\shortstack[l]{Low mixed \\ 401} & \shortstack[c]{12/6 \\ 0.0521, 414.3} & \shortstack[c]{12/2 \\ 0.0174, 1506.4} & \shortstack[c]{10/3 \\ 0.0260, 772.7} \\[1pt]
+\shortstack[l]{Near mixed \\ 401} & \shortstack[c]{12/6 \\ 0.0813, 606.5} & \shortstack[c]{12/7 \\ 0.0948, 590.6} & \shortstack[c]{12/4 \\ 0.0542, 256.6} \\[1pt]
+\shortstack[l]{Near mixed \\ 402} & \shortstack[c]{12/4 \\ 0.0565, 929.6} & \shortstack[c]{12/3 \\ 0.0423, 584.4} & \shortstack[c]{12/4 \\ 0.0565, 1077.9} \\[1pt]
+\shortstack[l]{Short-heavy \\ 401} & \shortstack[c]{12/3 \\ 0.0406, 1020.1} & \shortstack[c]{12/4 \\ 0.0542, 615.6} & \shortstack[c]{12/5 \\ 0.0677, 597.9} \\[1pt]
+\shortstack[l]{Bursty mixed \\ 401} & \shortstack[c]{12/5 \\ 0.0677, 925.3} & \shortstack[c]{11/6 \\ 0.0813, 672.9} & \shortstack[c]{11/3 \\ 0.0406, 336.6} \\[1pt]
+\bottomrule
+\end{tabular}
+\end{minipage}
+
+\clearpage
+{\small
+\bibliographystyle{ieeetr}
+\bibliography{refs}
+}
+\end{document}
+

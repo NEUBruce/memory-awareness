@@ -2,6 +2,8 @@
 
 CSE 291A course project, Option 1. This repository covers Phase 1, baseline and profiling.
 
+**综合中文报告初稿：** [Phase 1：FIFO 基线、上下文复用与共享 KV 容量边界](PHASE1_REPORT.zh-CN.md)，汇总 trace 重放与在线任务结果，并逐项对照 Phase 1 要求。
+
 **Research question:** When does fixed-concurrency serving become inefficient for mixed agent workloads, and can memory-aware adaptive concurrency complete more agent work while keeping memory bounded?
 
 Multi-step LLM agents re-send their whole conversation on every step, so each request is longer than the last and needs more KV-cache memory. We serve such agents with llama.cpp behind a FIFO scheduler that admits at most K requests at a time, and measure where fixed K stops working.

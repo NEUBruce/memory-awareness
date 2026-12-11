@@ -1,0 +1,368 @@
+% =====================================================================
+%  CSE 291A Phase 1 Report -- Memory-Aware Agent Edge Serving
+%  Group option-1-group-20
+% =====================================================================
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[letterpaper,textwidth=7.0in,textheight=9.0in,
+            columnsep=0.28in,centering]{geometry}
+\IfFileExists{newtxtext.sty}{
+  \usepackage{newtxtext,newtxmath}
+}{
+  \usepackage{times}
+  \usepackage{mathptmx}
+}
+\usepackage{amsmath}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[font=small,labelfont=bf,skip=2pt]{caption}
+\usepackage[compact]{titlesec}
+\usepackage[hidelinks]{hyperref}
+\usepackage[capitalise]{cleveref}
+
+% ---- tight spacing for 2-page body constraint ----
+\setlist{nosep,leftmargin=*}
+\titlespacing{\section}{0pt}{3pt plus 1pt minus 1pt}{1.5pt plus 1pt minus 1pt}
+\titlespacing{\subsection}{0pt}{2pt plus 1pt minus 1pt}{1.0pt plus 1pt minus 1pt}
+
+\setlength{\textfloatsep}{5pt plus 1pt minus 1pt}
+\setlength{\floatsep}{4pt plus 1pt minus 1pt}
+\setlength{\intextsep}{4pt plus 1pt minus 1pt}
+\setlength{\abovecaptionskip}{2pt}
+\setlength{\belowcaptionskip}{0pt}
+
+\newcommand{\tautwo}{$\tau^2$-bench}
+\newcommand{\llamacpp}{\texttt{llama.cpp}}
+
+% Compact bibliography formatting
+\let\oldthebibliography\thebibliography
+\renewcommand{\thebibliography}[1]{%
+  \oldthebibliography{#1}%
+  \setlength{\itemsep}{0pt plus 0.3pt}%
+  \setlength{\parskip}{0pt}%
+}
+
+\pagestyle{plain}
+
+\title{\vspace{-0.55in}\Large\bfseries Memory-Aware Agent Edge Serving: Phase 1 Report}
+\author{Haonian Luo \qquad Ruolan Xie \qquad Minghao Pan\\
+  \normalsize Department of Computer Science and Engineering, UC San Diego\\
+  \normalsize \texttt{\{hal217, r2xie, m7pan\}@ucsd.edu} \quad CSE 291A, Fall 2026}
+\date{\vspace{-0.32in}}
+
+\begin{document}
+\maketitle
+
+% =====================================================================
+\section{Problem and Research Question}
+\label{sec:problem}
+
+Multi-step LLM agents execute iteratively across model inference, tool execution, and user interaction. Because conversational agents re-send their cumulative dialogue history on every turn, input prompt lengths typically grow over a task's lifetime. On edge servers operating under strict DRAM and GPU VRAM constraints, a fixed concurrency limit $K$ is hard to choose: a small $K$ makes agent steps wait in the queue and lengthens task completion time, while a large $K$ admits more context than the KV pool can hold once several tasks grow at the same time, so tasks fail midway.
+
+\textbf{Research Question.} \emph{When does fixed-concurrency serving become inefficient for mixed agent workloads, and can memory-aware adaptive concurrency complete more agent work while keeping memory strictly bounded?}
+
+Phase~1 addresses the baseline characterization of this question. We build an end-to-end FIFO scheduling gateway, implement fine-grained dual-level telemetry, and evaluate two complementary workloads on Qwen3-8B (Q4\_K\_M) with \llamacpp{}: (1) closed-loop replay using the dev split of a 1,004-call, 50-task $\tau^2$-Bench-Verified airline dataset across 22 replay configurations on a 32k-token KV pool (plus 24 startup memory measurements); and (2) live multi-domain $\tau^2$-Bench tasks across 15 conditions (312 task runs) with thinking enabled and completion counts including reasoning tokens on a 128k-token KV pool.
+
+% =====================================================================
+\section{Background and Related Work}
+\label{sec:related}
+
+Datacenter engines provide mechanisms for managing KV pressure: vLLM~\cite{vllm} pages
+the KV cache and preempts requests, and SGLang~\cite{sglang} evicts cached
+prefixes. Our frozen \llamacpp{} configurations preallocate KV storage and lack
+active-request paging/preemption; idle-slot cache reclamation is available.
+Admission control is therefore a key lever against capacity failures (\cref{tab:related}).
+
+PKAS~\cite{pkas} and WAIT~\cite{wait} account for decode-stage growth, but not cross-turn dependencies. Agent systems address program-level preemption (Autellix~\cite{autellix}), intercepted-generation caches (InferCept~\cite{infercept}), and tool-aware retention (Continuum~\cite{continuum}). Our gateway lacks these runtime controls. Preallocation hides pool pressure from peak VRAM; admission must anticipate both decode growth~\cite{congestion} and later agent turns.
+
+\begin{table}[t]
+\centering\scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabularx}{\columnwidth}{@{}p{0.24\columnwidth}XX@{}}
+\toprule
+System & KV Memory Mechanism & Limitation for Edge Agent Serving \\
+\midrule
+vLLM~\cite{vllm} & PagedAttention; block swapping & Needs runtime paging/preemption \\
+SGLang~\cite{sglang} & Radix tree cache; LRU eviction & Optimizes prefix reuse, not admission volume \\
+PKAS~\cite{pkas}, WAIT~\cite{wait} & Predictive admission scheduling & Request-level growth; no cross-turn dependencies \\
+Autellix~\cite{autellix}, Continuum~\cite{continuum} & Program scheduling / retention & Needs runtime scheduling/cache controls \\
+Our gateway + \llamacpp{} & Static preallocated unified pool & No paging/preemption; overcommitment fails \\
+\bottomrule
+\end{tabularx}
+\caption{Comparison of KV-cache memory management approaches.}
+\label{tab:related}
+\end{table}
+
+% =====================================================================
+\section{System Design and Methodology}
+\label{sec:setup}
+
+\textbf{Control Knobs ($N,K,S$).} $N$ is concurrent agent tasks, $K$ is the gateway's in-flight HTTP request limit, and $S$ is backend slots for execution/context retention. When $K>S$, admitted requests can queue inside the backend. More slots do not guarantee each can reach the request context cap.
+
+\textbf{Implementation and Telemetry.} \texttt{FIFOAdmission} uses an \texttt{asyncio.Lock}, deque, and per-waiter futures with cancellation-safe accounting. Trace \texttt{replay.py} drives $N=12$ agents using recorded messages and forced output lengths (\texttt{max\_tokens}, \texttt{ignore\_eos}); prompt counts differ by 0.65\% on average in validation. Live \texttt{driver.py} executes 24 unique tasks (8/domain: airline, retail, telecom), real tools, and external user simulation; the tool-delay subset has 8 tasks. Request telemetry links queue/timing/token/cache counts to task E2E, steps, reward, and failures.
+
+% =====================================================================
+\section{Experimental Findings}
+\label{sec:results}
+
+Both workloads run on Blackwell MIG 1g.24gb, 8 CPU cores, and 16\,GiB host RAM. Tables/curves are in Appendices~\ref{app:tables}--\ref{app:figures}.
+
+\textbf{Concurrency and Service Capacity (Q1).} In trace replay (input-to-output token ratio of 119:1), the workload is input-heavy. Throughput plateaus at low $K$, consistent with a service-capacity bottleneck; GPU utilization was not exposed by the MIG device. On short tasks, moving from $K=1$ to $K=2$ increases task throughput by 28\% (5.0 to 6.4 tasks/min), but falls back at $K=4$ (5.4 tasks/min). For long/mixed tasks, $K=1$ to 2 changes token throughput by $-2.3\%$/$+6.0\%$; $K=4$ reduces it by 16.7\%/11.1\% relative to $K=1$. In live runs with long reasoning outputs, scaling gateway admission from $K=8$ to $K=12$ shows no consistent goodput gain across three paired seeds (0.2555 vs.\ 0.2572 tasks/min; Table~\ref{tab:live_repeats}). 
+
+\emph{Queue Transfer Effect.} When slot capacity is restricted ($S=8$), elevating $K$ from 8 to 16 decreases gateway queue P95 from 118.0\,s to 48.8\,s, but pushes an average of 5.11 queued requests into the backend server. Request P95 changes from 205.6\,s to 183.7\,s, while output volume also changes; shorter gateway queues alone do not establish a scheduling benefit. Backend time includes internal waiting and execution.
+
+\textbf{Context Growth, Late Failures, and Wasted Work (Q2).} Multi-step context accumulation causes two distinct failure modes under fixed concurrency:
+(1)~\emph{Late Failures}: In replay E3 at $K=4$, long tasks execute smoothly through early steps while contexts are short. Between steps 8 and 21, the combined context sizes breach the 32k shared pool. Task completion plummets to 20\%, and \textbf{84.6\% of usage-accounted tokens are wasted} on ultimately failed tasks (whole run including drain) (Table~\ref{tab:e3}).
+(2)~\emph{Cascading Collapses}: At $K=8$, initial prompts of 8 tasks (each $\sim$4.5k) immediately exceed 32k tokens, causing repeated all-request failure cascades; observed retry/queue cycles are about 19 seconds. Similarly, in live runs at $S16/K16$, 7 fatal shared-pool exhaustion events triggered 112 HTTP 500 errors, rendering 6 tasks completely unscoreable.
+
+\textbf{Inter-Step Tool Delays and Idle Bubbles (Q3).} The effect of tool execution delay depends fundamentally on queue backlog ($N$ vs.\ $K$). In replay E4 ($N=12 \gg K=2$), varying tool delay across 0\,s, 0.5\,s, and 2\,s changes throughput by $<2\%$ (3,934/3,939/3,872 tok/s), because queued tasks immediately backfill compute slots. Conversely, in live runs with zero backlog ($N=K=8$), injecting 5\,s tool delays is associated with no busy backend slots for \textbf{15.1\% of the observation window} (vs.\ 1.8\% at 0\,s delay; Table~\ref{tab:tool_delay}). This is consistent with insufficient ready work to mask pauses; one run per delay and changing generation paths limit causal attribution.
+
+\textbf{Context Retention and Prefix Reuse (Q4).} In replay E5, disabling prefix caching at $K=2$ cuts token throughput in half (3,939 to 1,958 tok/s, $-50.3\%$), slashes task completion from 1.8 to 0.6 tasks/min ($-66.7\%$), and inflates P50 step latency by about 75\% (18.5\,s to 32.4\,s; Table~\ref{tab:e4_e5}). In live runs, expanding retention capacity from $S=8$ to $S=16$ at $K=8$ elevates prompt cache hit rate from 49.6\% to 84.4\%, reducing summed per-request prefill timings by 49.8\% (948.6\,s to 476.2\,s); batch duration falls 17.3\%. These timing sums are not GPU wall time, and live generation/User paths also differ. However, retained context directly consumes the same shared KV capacity required by active decoding.
+
+\textbf{Bottlenecks and VRAM Telemetry (Q5).} Analytical accounting (E1) gives 144\,KiB of f16 KV storage per token for this Qwen3-8B configuration ($36 \times 8 \times 128 \times 2 \times 2$ bytes). A 32,768-token pool demands 4,608\,MiB KV buffer. Across all live runs, peak GPU VRAM stayed near 22.84\,GiB. Peak VRAM alone does not reveal internal KV pool saturation. The system bottleneck forms a three-tier hierarchy: (1) service capacity (input-heavy replay; decode dominates live request timings); (2) shared KV pool exhaustion (causing catastrophic batch dropouts); and (3) single-request context limits (9 live responses truncated at the configured 32k request cap with \texttt{finish\_reason=length}; distinct from HTTP failures).
+
+% =====================================================================
+\section{Validity and Rejecting False Goodput}
+\label{sec:validity}
+
+We explicitly audit and reject deceptive throughput artifacts: (1)~\textbf{Static Split Illusion (E6)}: Splitting 32k KV into $4 \times 8\text{k}$ slots yields an apparent 4.0 tasks/min (7,278 tok/s), but achieves only 65\% completion because requests $>8\text{k}$ are rejected on arrival; dropping long tasks artificially inflates apparent speed (Table~\ref{tab:e6}). (2)~\textbf{Batch Truncation}: S16/K16 finished in 2,198.7\,s (vs.\ 2,569.1\,s for S16/K8), but 6 tasks lacked scores after HTTP failures and recorded output fell 45.7\% (173,065 vs.\ 318,630 tokens). This shorter run is not evidence of improved serving. (3)~\textbf{Task Quality}: The 24-task conditions score 7--12 successes, and tool-delay runs score 5--7/8. Generation and quality vary; logs establish KV capacity failures, but do not prove quality invariance across $K$.
+
+% =====================================================================
+\section{Implications and Phase 2 Roadmap}
+\label{sec:conclusion}
+
+\textbf{Fixed Baselines.} Shared-pool replay uses \textbf{$K=2$} as a common reference: it maximizes short-task throughput, while long/mixed task rates favor $K=1$ or tie. Static $2\times16$k achieves 2.4 mixed tasks/min and remains a layout-specific reference. Live \textbf{$S16/K8$} has zero HTTP errors in 72 paired task runs. The equal pool/$K$ ratios ($32,768/2=131,072/8$) are not safety guarantees.
+
+\textbf{Phase 2.} Implement token-budget admission: \(T_{\text{resident}}+\Delta T_{\text{prompt}}+T_{\text{headroom}}\le C_{\text{pool}}\), accounting for idle retained caches and prefix reuse. Calibrate growth reserves on dev tasks, keep retention $S$ separate from execution $K$, and admit ready work during tool pauses. Compare tuned fixed baselines on held-out tasks with varying arrivals, policy overhead, low-benefit cases, and long-task fairness. Predicted growth reduces risk; strict safety requires worst-case reservation or verified runtime enforcement.
+
+% =====================================================================
+{\normalsize
+\bibliographystyle{abbrv}
+\bibliography{refs}
+}
+
+% =====================================================================
+% ========================= APPENDIX ==================================
+% =====================================================================
+\clearpage
+\appendix
+\onecolumn
+
+\section{Project Timeline and Milestone Accounting}
+\label{app:timeline}
+
+\begin{table*}[ht!]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}llXl@{}}
+\toprule
+Date / Window & Milestone & Key Deliverables and Artifacts & Status \\
+\midrule
+Oct 16, 2026 & Project Proposal & Finalized problem statement, methodology, and scope & Completed \\
+Nov 1, 2026  & Environment & UCSD DataHub A30 / Blackwell MIG slices, \llamacpp{} build, Qwen3-8B Q4\_K\_M & Completed \\
+Nov 1--2, 2026 & Infrastructure Pipeline & FIFO gateway, telemetry logger, closed-loop replay, multi-domain live runner & Completed \\
+Nov 2, 2026  & Trace Dataset & 50 $\tau^2$-Bench airline tasks (1,004 agent calls, 482 user simulator calls); \texttt{data/} & Completed \\
+Nov 2--3, 2026 & Replay Sweeps (E1--E6) & 24 startup measurements (E1); 22 replay conditions (E3--E6) & Completed \\
+Nov 3--4, 2026 & Live Runs & 15 conditions (312 task executions, 306 scored); sweep S8/S16 $\times$ K8/K12/K16, paired repeats & Completed \\
+Nov 4, 2026  & Phase 1 Report & Code, data summaries, performance curves, and this report & \textbf{Completed} \\
+\midrule
+Nov 11, 2026 & Adaptive Policy Prototype & Implement dynamic token-budget tracker and growth-headroom estimator (M4) & Planned \\
+Nov 18, 2026 & Dev Tuning & Tune adaptive admission thresholds against dev replay and live runs (M5) & Planned \\
+Nov 25, 2026 & Held-Out Evaluation & Evaluate adaptive policy against tuned fixed baselines ($K=2, S16/K8$) on held-out tasks (M6) & Planned \\
+Dec 10, 2026 & Final Report \& Archive & Comprehensive report, ablation studies, and finalized open-source codebase (M7) & Planned \\
+\bottomrule
+\end{tabularx}
+\caption{Project timeline and Phase 1 artifacts; future dates are tentative team targets.}
+\label{tab:timeline}
+\end{table*}
+
+\section{Experimental Data Tables}
+\label{app:tables}
+
+\begin{table*}[ht!]
+\centering\small
+\begin{tabular}{@{}rrlrrr@{}}
+\toprule
+Context Budget (\texttt{-c}) & Slots (\texttt{-np}) & Allocation Mode & Model Weights (MiB) & KV Cache Buffer (MiB) & Compute Buffer (MiB) \\
+\midrule
+8,192  & 8 & Unified Shared & 4,455.3 & 1,152.0 & 112.0 \\
+16,384 & 8 & Unified Shared & 4,455.3 & 2,304.0 & 120.0 \\
+32,768 & 8 & Unified Shared & 4,455.3 & 4,608.0 & 136.0 \\
+65,536 & 8 & Unified Shared & 4,455.3 & 9,216.0 & 168.0 \\
+32,768 & 4  & Static Split ($4 \times 8\text{k}$) & 4,455.3 & 4,608.0 & 112.0 \\
+32,768 & 8  & Static Split ($8 \times 4\text{k}$) & 4,455.3 & 4,608.0 & 108.0 \\
+\bottomrule
+\end{tabular}
+\caption{E1: six representative rows from 24 startup measurements (slots 1/4/8). Compute column reports GPU compute buffers only. KV buffer scales strictly with \texttt{-c} at 144\,KiB/token.}
+\label{tab:e1}
+\end{table*}
+
+\begin{table*}[ht!]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrrrrrr@{}}
+\toprule
+Workload Mix & $K$ & Completed & Failed & Completion & Tasks/min & Steps/min & Logical tok/s & Step P50 (s) & Queue P95 (s) \\
+\midrule
+\multirow{4}{*}{Short Tasks (\texttt{dev\_short})} 
+ & 1 & 25 & 0 & 100\% & 5.0 & 44.4 & 4,399 & 13.9 & 21.8 \\
+ & \textbf{2} & \textbf{32} & \textbf{0} & \textbf{100\%} & \textbf{6.4} & \textbf{58.8} & \textbf{5,808} & \textbf{10.6} & \textbf{12.7} \\
+ & 4 & 27 & 0 & 100\% & 5.4 & 47.6 & 4,719 & 13.0 & 11.9 \\
+ & 8 & 0 & 120 & 0\% & 0.0 & 0.0 & 0 & -- & 19.2 \\
+\midrule
+\multirow{4}{*}{Long Tasks (\texttt{dev\_long})} 
+ & 1 & 4 & 0 & 100\% & 0.8 & 31.0 & 3,733 & 21.1 & 26.6 \\
+ & \textbf{2} & \textbf{4} & \textbf{0} & \textbf{100\%} & \textbf{0.8} & \textbf{29.6} & \textbf{3,647} & \textbf{21.3} & \textbf{24.7} \\
+ & 4 & 2 & 8 & 20\% & 0.4 & 28.6 & 3,111 & 18.9 & 23.6 \\
+ & 8 & 0 & 120 & 0\% & 0.0 & 0.0 & 0 & -- & 19.2 \\
+\midrule
+\multirow{4}{*}{Mixed Tasks (\texttt{dev\_mixed})} 
+ & 1 & 10 & 0 & 100\% & 2.0 & 33.0 & 3,716 & 19.8 & 25.4 \\
+ & \textbf{2} & \textbf{9} & \textbf{0} & \textbf{100\%} & \textbf{1.8} & \textbf{34.0} & \textbf{3,939} & \textbf{18.5} & \textbf{23.2} \\
+ & 4 & 8 & 4 & 67\% & 1.6 & 31.4 & 3,304 & 18.1 & 21.7 \\
+ & 8 & 0 & 120 & 0\% & 0.0 & 0.0 & 0 & -- & 19.2 \\
+\bottomrule
+\end{tabular}%
+}
+\caption{E3 Trace Replay Concurrency Sweep across Workload Mixes (60--360\,s window, $N=12, S=16$, KV=32,768). Completion is ok/(ok+failed+timeout) ending in-window; cancelled tasks are excluded. Step/token rates and latency use HTTP 200 responses; token rate counts prompt+output, including cached prompts. Queue P95 includes all HTTP statuses.}
+\label{tab:e3}
+\end{table*}
+
+\begin{table*}[ht!]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+Ablation Experiment & Condition & Cache Hit & Logical tok/s & Tasks/min & Step P50 (s) & Queue P95 (s) & Notes \\
+\midrule
+\multirow{3}{*}{E4: Tool Delay ($K=2$, Mixed)} 
+ & 0.0\,s delay & 71\% & 3,934 & 1.8 & 18.5 & 22.7 & Queue backlog masks delay \\
+ & 0.5\,s delay (Baseline) & 72\% & 3,939 & 1.8 & 18.5 & 23.2 & Standard inter-step delay \\
+ & 2.0\,s delay & 71\% & 3,872 & 1.8 & 17.9 & 20.2 & Throughput delta $<2\%$ \\
+\midrule
+\multirow{2}{*}{E5: Prefix Cache ($K=2$, Mixed)} 
+ & Prompt Cache ON & 72\% & 3,939 & 1.8 & 18.5 & 23.2 & Standard reuse enabled \\
+ & Prompt Cache OFF & 0\% & 1,958 & 0.6 & 32.4 & 39.3 & \textbf{Throughput drops 50.3\%} \\
+\bottomrule
+\end{tabular}%
+}
+\caption{E4 Tool Delay and E5 Prefix Cache Ablation Results (Trace Replay, Mixed workload, $K=2$).}
+\label{tab:e4_e5}
+\end{table*}
+
+\begin{table*}[ht!]
+\centering\small
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+KV Layout Mode & Configuration & Completed & Failed & Completion & Tasks/min & Logical tok/s \\
+\midrule
+Unified Shared & 32k shared, $K=2$ & 9 & 0 & 100\% & 1.8 & 3,939 \\
+Static Split & $1 \times 32\text{k}$ slot & 10 & 0 & 100\% & 2.0 & 3,716 \\
+Static Split & $2 \times 16\text{k}$ slots & 12 & 0 & 100\% & 2.4 & 4,725 \\
+Static Split & $4 \times 8\text{k}$ slots & 20 & 11 & \textbf{65\%} & \textbf{4.0} & \textbf{7,278} \\
+Static Split & $8 \times 4\text{k}$ slots & 0 & 125,535 & 0\% & 0.0 & 0 \\
+\bottomrule
+\end{tabular}
+\caption{E6 Memory Layout Comparison: Static per-slot allocation vs.\ unified shared pool ($N=12$, Mixed workload). $4 \times 8\text{k}$ inflates throughput by discarding requests $>8\text{k}$.}
+\label{tab:e6}
+\end{table*}
+
+\begin{table*}[ht!]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Extra Tool Delay & Agent Tool Calls & Batch Wall Time (min) & Total Output Tokens & Success Rate & No Busy Slots & Injected Delay \\
+\midrule
+0.0\,s & 71 & 8.66 & 66,531 & 5 / 8 & 1.8\% & 0\,s \\
+1.0\,s & 66 & 8.33 & 56,474 & 5 / 8 & 3.2\% & 66\,s \\
+5.0\,s & 75 & 14.42 & 73,160 & 7 / 8 & \textbf{15.1\%} & 375\,s \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Controlled Tool Delay Experiment in Live $\tau^2$-Bench Runs ($N=K=8, S=16$, fixed 8-task subset, Seed 300; one run per delay). No-busy-slot fractions cover first Agent request to last task end, measured from sampled slots rather than hardware utilization.}
+\label{tab:tool_delay}
+\end{table*}
+
+\begin{table*}[ht!]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lllrrrrr@{}}
+\toprule
+Seed & Gateway $K$ & Slots $S$ & Successful / Submitted & Batch Time (min) & Goodput (tasks/min) & HTTP 500 Errors & Cache Hit \\
+\midrule
+\multirow{2}{*}{Seed 300} & $K=8$ & $S=16$ & 11 / 24 & 42.82 & 0.257 & 0 & 84.4\% \\
+ & $K=12$ & $S=16$ & 10 / 24 & 38.76 & 0.258 & 0 & 80.4\% \\
+\midrule
+\multirow{2}{*}{Seed 301} & $K=8$ & $S=16$ & 8 / 24 & 32.91 & 0.243 & 0 & 85.8\% \\
+ & $K=12$ & $S=16$ & 8 / 24 & 29.45 & 0.272 & 0 & 84.7\% \\
+\midrule
+\multirow{2}{*}{Seed 302} & $K=8$ & $S=16$ & 9 / 24 & 33.77 & 0.266 & 0 & 86.9\% \\
+ & $K=12$ & $S=16$ & 12 / 24 & 49.63 & 0.242 & \textbf{12 (1 capacity failure)} & 80.4\% \\
+\midrule
+\textbf{Across runs $K=8$} & $K=8$ & $S=16$ & \textbf{28 / 72} & -- & \textbf{0.2555 (mean)} & \textbf{0} & \textbf{85.7\%} \\
+\textbf{Across runs $K=12$} & $K=12$ & $S=16$ & \textbf{30 / 72} & -- & \textbf{0.2572 (mean)} & \textbf{12} & \textbf{81.8\%} \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Live $\tau^2$-Bench Paired Repeats across Random Seeds ($N=24, S=16$, KV=131,072 tokens). Goodput means reward-successes per batch minute. Mean run goodput is similar; pooled goodput (total successes/total time) is 0.2557/0.2546 for K8/K12. Cache fractions are unweighted run means.}
+\label{tab:live_repeats}
+\end{table*}
+
+\clearpage
+\section{Diagnostic Figures and Telemetry Profiles}
+\label{app:figures}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.92\textwidth]{figs/replay-curves.png}
+\caption{Trace Replay E3 Performance Curves across Concurrency $K \in \{1, 2, 4, 8\}$ and Workload Mixes (Standard 60--360\,s window, $N=12, S=16$, KV=32,768 tokens). Shows the short-task throughput peak at $K=2$, catastrophic completion collapse at $K \ge 4$ for long tasks, and gateway queue P95 (all statuses).}
+\label{fig:replay_curves}
+\end{figure}
+
+\vspace{0.1in}
+
+\begin{figure}[ht!]
+\centering
+\begin{minipage}{0.48\textwidth}
+  \centering
+  \includegraphics[width=\linewidth]{figs/fig_dataset.png}
+  \caption{Trace dataset distribution: prompt/output token distributions, step counts per task, and context growth trajectories (50 airline tasks, 1,004 calls).}
+  \label{fig:dataset_dist}
+\end{minipage}\hfill
+\begin{minipage}{0.48\textwidth}
+  \centering
+  \includegraphics[width=\linewidth]{figs/k12-capacity-failure.png}
+  \caption{Timeline of shared KV pool exhaustion under live $S16/K12$ (Seed 302). Logical slot counters sum to about 130,965 near the HTTP 500 cascade; these counters are a proxy, not exact physical KV occupancy.}
+  \label{fig:k12_failure}
+\end{minipage}
+\end{figure}
+
+\clearpage
+
+\begin{figure}[ht!]
+\centering
+\begin{minipage}{0.48\textwidth}
+  \centering
+  \includegraphics[width=\linewidth]{figs/paired-repeats.png}
+  \caption{Live $\tau^2$-Bench paired repeats for $K=8$ vs.\ $K=12$ across Seeds 300, 301, and 302 ($N=24, S=16$). Goodput changes have different signs across seeds; no consistent advantage for $K=12$ is established.}
+  \label{fig:paired_repeats_diag}
+\end{minipage}\hfill
+\begin{minipage}{0.48\textwidth}
+  \centering
+  \includegraphics[width=\linewidth]{figs/tool-delay.png}
+  \caption{Controlled tool delay diagnostics in live runs ($N=K=8$). Longer tool delays accompany more time with no busy slots (up to 15.1\%); each delay has one run and output paths differ.}
+  \label{fig:tool_delay}
+\end{minipage}
+\end{figure}
+
+
+
+\end{document}
